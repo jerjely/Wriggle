@@ -1,0 +1,12 @@
+# Pinned versions used for the installer builds (GitHub Actions) and the Linux test build.
+# Chosen to have wheels for Windows x64, macOS arm64 AND macOS x86_64 on Python 3.11.
+# torch 2.2.2 is the last release with macOS Intel wheels; it needs numpy 1.x.
+numpy==1.26.4
+scipy==1.15.3
+scikit-image==0.25.2
+opencv-python-headless==4.11.0.86
+PySide6==6.8.3
+pyqtgraph==0.13.7
+torch==2.2.2
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.10

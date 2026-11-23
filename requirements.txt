@@ -1,0 +1,10 @@
+# Runtime packages for running from source (python -m wormtrack).
+# The installers use the pinned versions in requirements-build.txt.
+numpy
+scipy
+scikit-image
+opencv-python
+PySide6>=6.5
+pyqtgraph>=0.13
+# For tracking with a trained network (recommended) and for training:
+torch

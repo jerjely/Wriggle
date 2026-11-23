@@ -1,0 +1,209 @@
+# Wriggle
+
+**Wriggle** tracks a single worm in a dish video and measures how it moves. It follows the whole body, also when the worm coils, crosses itself or tucks its head under its body, and it keeps head and tail apart, which is where point-tracking tools tend to fail on worms.
+
+- fits a 50-point centreline to the body in every frame and carries it forward, so the head stays the head
+- tells head from tail by continuity, by the pattern of food in the gut and, optionally, by a small neural network (WormNet) that you train on frames you label yourself
+- marks the frames where a tip is not visible, so they can be left out of the analysis
+- measures body length, head and tail angle, head and tail speed, straightness, compactness and coiling
+- checks itself: you click head and tail on random frames and the app reports how often it was right
+- gives statistics for one recording (Results tab) and compares recordings and groups (Compare tab)
+
+Project files keep the ending `_wormtrack.npz` from the app's earlier name, WormTrack.
+
+## Screenshots
+
+![The Tracking tab: the fitted centreline with head (red) and tail (green) on the video, and length, angles, speeds, shape and coiling over time below.](docs/screenshots/01_tracking.jpg)
+
+![Validation: random frames are shown without the fitted line, you click the head and then the tail, and the app scores the track against your clicks.](docs/screenshots/02_validation.jpg)
+
+![Labelling a difficult frame by drawing the body from head to tail; these frames train the network and a quarter of them are kept aside as its test.](docs/screenshots/03_labelling.jpg)
+
+![The Results tab: summary of one recording, distributions of each measure, and the same measures in time bins.](docs/screenshots/04_results.jpg)
+
+![The Compare tab: one row per recording, with groups compared for the chosen measure (here coiling in control and treated worms).](docs/screenshots/05_compare.jpg)
+
+The screenshots show a synthetic worm video (`python -m wormtrack.demo`), not a real recording.
+
+## Install
+
+Download the file for your computer from the [latest release](https://github.com/jerjely/Wriggle/releases/latest):
+
+| System | File | Notes |
+|---|---|---|
+| Windows 10 / 11 (64-bit) | `Wriggle-<version>-Windows-setup.exe` | Installs for your user only (no admin rights). Adds a Start menu entry, and a desktop shortcut if you tick it. |
+| macOS, Apple silicon (M1–M4) | `Wriggle-<version>-macOS-AppleSilicon.pkg` | Installs **Wriggle** into /Applications. |
+| macOS, Intel | `Wriggle-<version>-macOS-Intel.pkg` | Installs **Wriggle** into /Applications. |
+
+The installers are not code-signed, so your system will warn you the first time:
+
+- **Windows:** SmartScreen says "Windows protected your PC". Click **More info → Run anyway**.
+- **macOS:** the installer "cannot be opened". Open **System Settings → Privacy & Security**, scroll down, click **Open Anyway**, then open the .pkg again.
+
+To check an installation, run the built-in self-test. It writes a small synthetic worm video, tracks it, compares the result with the known truth and opens the window offscreen (about a minute):
+
+```
+Windows:  "%LOCALAPPDATA%\Programs\Wriggle\Wriggle.exe" --selftest --log selftest.log
+macOS:    /Applications/Wriggle.app/Contents/MacOS/Wriggle --selftest --log selftest.log
+```
+
+`selftest.log` should end with `SELFTEST OK`. **About** (top right; on a Mac in the Wriggle menu) shows the version.
+
+### What is and is not inside the installer
+
+- **Inside:** everything needed to track, validate, label and analyse, including PyTorch (CPU), so a trained network works straight away.
+- **Not inside: a trained network.** There is no general worm network yet. Without one, Wriggle tracks from the body outline and the food pattern, which is enough for many recordings. For the difficult ones you train a network on your own labelled frames (see below).
+- **Not inside: training and GPU tracking.** Training needs a graphics card, so it runs from source: on Google Colab with `Wriggle_Colab.ipynb`, or on a computer with an NVIDIA card. The installed app uses the processor only; tracking with a network then runs at about 1–2 frames per second.
+
+## Install from source (development)
+
+You need Python 3.10–3.12. The installers use Python 3.11.
+
+| | Windows (conda) | macOS |
+|---|---|---|
+| install | double-click `install.bat`: creates the conda environment `wormtrack` | double-click `install.command`: creates `.venv` |
+| start | double-click `start.bat` | double-click `start.command` |
+
+Or by hand, in any environment:
+
+```
+pip install -r requirements.txt
+python -m wormtrack                 (python run_wormtrack.py does the same)
+python -m wormtrack --selftest      (the self-test, from source)
+```
+
+macOS: the first time, right-click `start.command` → Open. For an NVIDIA card, install the CUDA build of PyTorch from https://pytorch.org/get-started/locally/ in place of the plain `torch`.
+
+## How to use it
+1. **Open video.** A background is built from 120 frames (~10–20 s).
+2. **Check detection.** The white outline should hug the body. Adjust the threshold if not.
+3. **Calibrate (optional).** Tick "Show detected dish rim" and enter the real diameter
+   of the dashed circle, or type px/mm directly. Without calibration, units are px.
+4. **Set the head.** Go to a frame where both ends are visible, click "Set head",
+   click the head. Then "Track from current frame". About 6–8 frames/s at 2592×1944;
+   the project autosaves next to the video (`*_wormtrack.npz`).
+5. **Review.** Scrub with the slider, the plots (drag the blue line) or ←/→ (Shift = 10 frames);
+   Space plays. Red = head, green = tail.
+6. **Fix errors.**
+   - Labels switched → go to the first wrong frame → "Swap head/tail from this frame on".
+   - Several stretches wrong → run a validation round and/or label frames, then
+     "Fix head/tail from my clicks and labels": every hand-checked frame is used to put the
+     labels right in between. Afterwards run a fresh validation round, because the clicks
+     that were used for the fix no longer count as an independent test.
+   - Fit lost the body → go to a frame where both ends are visible → "Set head",
+     click the head → "Re-track from this frame".
+7. **Seen tips.** A tip counts as seen when it is a free tip of the silhouette
+   (background ahead of it, no unexplained body beside it) or, with a network loaded,
+   when the network finds a tip there. Otherwise the model simply stopped there, so its
+   position, angle and speed are not measurements. The "Not seen" strip shows these
+   frames for head (red) and tail (green). Choose "Exclude: head / tail / either tip not
+   seen" to leave them out of the summary table and the CSV. Body length is only
+   meaningful when both tips are seen.
+8. **Analyse.** Drag the blue region on the top plot (or type the range) to set the
+   analysis window. The table updates live. Export per-frame CSV, summary CSV, overlay video.
+
+## Head/tail check and validation
+- **Head/tail plot.** The gut contents make a dark/light pattern along the body that stays
+  with the worm. The tracker compares it in both orientations every frame: above 0 the
+  labels agree with the pattern, below 0 the reversed labelling fits better. The tracker
+  uses it to choose between alternative fits, and relabels a stretch that contradicts the
+  pattern for 2–3 s (orange line = automatic correction). Low or negative stretches are
+  where to look first.
+- **Validation.** "Start validation" shows random frames from the analysis range without
+  the fitted line. Click the head, then the tail ("This end is not visible" skips one).
+  The app reports how often head/tail are right and how far the tracked ends are from
+  your clicks. Clicks are saved in the project and re-scored after any re-tracking;
+  green dots / red crosses in the Head/tail plot mark them. "Go to next disagreement"
+  jumps to frames where the track and your clicks differ.
+
+## WormNet: a network for the cases the outline cannot show
+
+When the head lies on or along the body, the outline does not show it. WormNet is a small network that finds the midline, the head tip and the tail tip from the image itself. Most of its training data is synthetic (the worm's own texture painted along new shapes, where the right answer is known); the frames you label by hand teach it the difficult cases and test it.
+
+The routine for a new video:
+
+1. Track it (outline, food pattern and, if you have one, a network).
+2. Validate with about 40 clicks. If head and tail are right, analyse.
+3. Only if validation fails: label 30–50 of the frames that went wrong, train on Colab, track again, validate again.
+
+### Labelling difficult frames (makes the network better)
+In Wriggle, group 7 "Labelling": set the analysis range, choose a number of frames and press
+"Start labelling". The app picks mostly frames where a tip is not seen, shows them enlarged and
+without the fitted line, and you draw the body from the HEAD to the TAIL: press on the head,
+drag along the body, release on the tail. Single clicks also add points, and strokes and clicks
+can be mixed. With "Snap strokes to the body centre" on, a stroke is pulled to the middle of the
+body where it is a single strand, and kept as drawn where the body touches or overlaps itself.
+Right-click or Backspace undoes the last stroke or click, Enter accepts, S skips a frame you
+cannot read. Hold Space and drag to move the view; the mouse wheel zooms. Labels are
+saved in the project. Every fourth labelled frame is kept aside and never trained on: those
+frames are the test.
+
+### Training
+
+With the labels in the project, from the source folder:
+
+1. `python -m wormnet.prepare gili01_wormtrack.npz gili01.avi --scale 2` writes the training pack `gili01_wormtrack_pack_s2.npz` (several videos give several packs).
+2. Put the pack, the video and the project into Google Drive, open `Wriggle_Colab.ipynb` in Google Colab with a GPU runtime and run it from top to bottom. It trains the network, tracks the video with it and writes both results to the Drive folder `Wriggle`. Each epoch prints how often head and tail are found on the held-out frames, and only a network that beats the one it started from is saved.
+3. On your own NVIDIA computer the same is `python -m wormnet.train *_pack_s2.npz --epochs 15 --out wormnet.pt` (add `--resume old.pt` to continue from an existing network). `python -m wormnet.evaluate <pack> <network.pt …>` scores existing networks on the held-out frames.
+
+### Using the trained network
+Put the network file (`wormnet*.pt`) next to the video, or in a folder called `Wriggle` in your home folder; it is loaded when a video
+or project is opened, or use "Load network (wormnet.pt)…". Frames tracked from then on use
+it: the model is pulled along the network's midline, ends are routed to the network's tips,
+and a tip counts as seen when the network finds it, even on or along the body. The tracker
+still decides which tip is the head (your click, continuity, food pattern). To apply it to
+an existing project, go to a frame with a good fit and press "Track from current frame".
+Without a GPU, tracking with the network is slower (roughly 1.5-2 frames/s on two CPU cores).
+
+## Tracking without the window, and on several cores
+
+From the source folder:
+
+```
+python -m wormtrack.cli gili01_wormtrack.npz gili01.avi                       (one run, start to end)
+python -m wormtrack.cli gili01_wormtrack.npz gili01.avi --jobs 5              (five pieces side by side)
+python -m wormtrack.cli gili01_wormtrack.npz gili01.avi --networks wormnet.pt (choose the network)
+```
+
+Without `--networks`, every `wormnet*.pt` in the current folder is used. `--jobs N` uses N cores: the video is cut into short pieces that are handed out as cores become free. It needs a project that is already tracked throughout (each piece starts from the existing fit at its first frame), and it reports whether the pieces join up. Finished pieces are kept, so if the run is stopped, the same command continues where it left off. On Colab this is part 3 of `Wriggle_Colab.ipynb`.
+
+## Measures
+| Column | Meaning |
+|---|---|
+| length | centreline length |
+| straightness | head-to-tail distance divided by body length: 1 = stretched out, 0 = ends together. Needs both tips, so it is plotted and summarised only where both are seen |
+| compactness | 1 − (spread of the body about its own centre) / (spread of a straight body of the same length): 0 = stretched out, higher = more balled up. Uses the whole body, so it is less sensitive to a misplaced tip |
+| coiling | all bends along the body added up, in full turns: 0 = straight, 0.5 = a U, 1 = one closed loop, 2 = a double coil |
+| head_angle / tail_angle | angle of the head (front 8 %) / tail (last 8 %) relative to the body axis (16 %→50 % of the body). The bends of the body in between decide which way round it is counted, so a head curled right back reads more than 180° |
+| head_bend / tail_bend | angle between the end segment and the next 8 % (local bend) |
+| head_speed / tail_speed | speed of the tip in the dish |
+| head_rel_speed / tail_rel_speed | tip speed relative to the neck (16 %), i.e. with whole-body motion removed |
+| centroid_speed | speed of the body centre |
+| head_hidden / tail_hidden | 1 = the tip is not seen (not a free tip of the silhouette and not found by the network); its position is then only where the model stopped, so it is left out of the summary medians |
+| sweeps/min | head or tail swings larger than 20° |
+
+Speeds are smoothed over 0.2 s (positions), plots over 0.5 s.
+
+## Limits
+Silhouette-based: in a tight knot, the route of the body through the knot is a best
+guess. Check the overlay there before using the numbers.
+
+## Making a release
+
+The installers are built by GitHub Actions (`.github/workflows/build-installers.yml`) on Windows, macOS Apple silicon and macOS Intel. Each build runs the self-test from source, builds the app, runs the self-test again inside the built app, packages it, installs the package and runs the self-test a third time in the installed copy. A release is only published if all three systems pass.
+
+- **Release:** push a tag such as `v1.0.0` (GitHub Desktop: Repository → Create tag… on the History tab, then Push), **or** on GitHub open Actions → Build installers → Run workflow and type `1.0.0` into the version box. That creates the tag and the release with the three files.
+- **Test only:** Actions → Build installers → Run workflow with the version box empty. It builds and tests, and the installers can be downloaded from the run's Artifacts, but nothing is released.
+
+The version shown in About comes from the tag. To rebuild the same pieces by hand:
+
+```
+pip install -r requirements-build.txt
+pyinstaller --noconfirm Wriggle.spec
+python tools/make_icon.py            (redraws the icon files)
+python tools/make_screenshots.py     (redraws docs/screenshots from the synthetic video)
+```
+
+## Licence
+
+MIT, © Gergely Szarka. See `LICENSE`.

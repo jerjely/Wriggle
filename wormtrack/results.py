@@ -1,0 +1,411 @@
+"""Results tab (statistics of one recording) and Compare tab (several recordings)."""
+import json, os
+import numpy as np
+import pyqtgraph as pg
+from PySide6 import QtCore, QtWidgets
+from . import metrics as MX
+
+# key, label, unit kind ('len' = px or mm, 'speed' = px/s or mm/s)
+KEYS = [
+    ('duration', 'Duration analysed', 's'),
+    ('head_seen', 'Head tip seen', '%'),
+    ('tail_seen', 'Tail tip seen', '%'),
+    ('length', 'Body length, median', 'len'),
+    ('straightness', 'Straightness, median', '0-1'),
+    ('compactness', 'Compactness, median', '0-1'),
+    ('coiling', 'Coiling, median', 'turns'),
+    ('head_speed', 'Head speed, median', 'speed'),
+    ('tail_speed', 'Tail speed, median', 'speed'),
+    ('head_rel_speed', 'Head speed relative to body, median', 'speed'),
+    ('tail_rel_speed', 'Tail speed relative to body, median', 'speed'),
+    ('centroid_speed', 'Centroid speed, median', 'speed'),
+    ('head_angle', '|Head angle|, median', 'deg'),
+    ('tail_angle', '|Tail angle|, median', 'deg'),
+    ('head_sweeps', 'Head sweeps (>20°)', '/min'),
+    ('tail_sweeps', 'Tail sweeps (>20°)', '/min'),
+]
+LABEL = {k: l for k, l, _ in KEYS}
+
+
+def unit_of(kind, u):
+    return {'len': u, 'speed': f'{u}/s'}.get(kind, kind)
+
+
+def _med(x, m):
+    x = np.asarray(x, float)[m]
+    x = x[np.isfinite(x)]
+    return float(np.median(x)) if len(x) else np.nan
+
+
+def key_values(M, sel, fps, exclude=None):
+    """The main measures of one recording (or one time bin) as numbers."""
+    s0 = sel & M['valid']
+    s = s0 & ~exclude if exclude is not None else s0
+    hv, tv = s & ~M['head_hidden'], s & ~M['tail_hidden']
+    both = hv & tv
+    n0, n = int(s0.sum()), int(s.sum())
+    v = dict(duration=n / fps,
+             head_seen=100 * float((~M['head_hidden'][s0]).mean()) if n0 else np.nan,
+             tail_seen=100 * float((~M['tail_hidden'][s0]).mean()) if n0 else np.nan,
+             length=_med(M['length'], both), straightness=_med(M['straightness'], both),
+             compactness=_med(M['compactness'], s), coiling=_med(M['coiling'], s),
+             head_speed=_med(M['head_speed'], hv), tail_speed=_med(M['tail_speed'], tv),
+             head_rel_speed=_med(M['head_rel_speed'], hv), tail_rel_speed=_med(M['tail_rel_speed'], tv),
+             centroid_speed=_med(M['centroid_speed'], s),
+             head_angle=_med(np.abs(M['head_angle']), hv), tail_angle=_med(np.abs(M['tail_angle']), tv))
+    for nm in ('head', 'tail'):
+        a = np.where(s, M[f'{nm}_angle'], np.nan)
+        v[f'{nm}_sweeps'] = len(MX.sweeps(a, fps)) / (n / fps) * 60 if n > fps else np.nan
+    v['frames'] = n
+    return v
+
+
+def load_light(fn):
+    """Read a Wriggle project without opening its video."""
+    D = np.load(fn, allow_pickle=True)
+    CL, fps = D['CL'], float(D['fps'])
+    R = float(D['R']) if np.isfinite(D['R']) else 9.0
+    px = float(D['px_per_mm']) if 'px_per_mm' in D.files else 0.0
+    M = MX.compute(CL, fps, px if px > 0 else None, width_px=2 * R * 4,
+                   ES=D['ES'] if 'ES' in D.files else None, NC=D['NC'] if 'NC' in D.files else None)
+    t = np.arange(len(CL)) / fps
+    a0, a1 = (float(D['range'][0]), float(D['range'][1])) if 'range' in D.files else (0.0, t[-1])
+    mode = ['none', 'head', 'tail', 'either'][int(D['exclusion'])] if 'exclusion' in D.files else 'none'
+    sel = (t >= a0) & (t <= a1)
+    vals = key_values(M, sel, fps, MX.exclusion_mask(M, mode))
+    name = os.path.basename(fn).replace('_wormtrack.npz', '').replace('.npz', '')
+    return dict(path=fn, name=name, group='', unit=M['unit'], vals=vals, range=(a0, a1), exclusion=mode)
+
+
+def _table(headers):
+    t = QtWidgets.QTableWidget(0, len(headers))
+    t.setHorizontalHeaderLabels(headers)
+    t.verticalHeader().setVisible(False)
+    t.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+    t.setAlternatingRowColors(True)
+    return t
+
+
+def _fmt(x):
+    if x is None or not np.isfinite(x):
+        return '–'
+    return f'{x:.0f}' if abs(x) >= 100 else (f'{x:.1f}' if abs(x) >= 10 else f'{x:.2f}')
+
+
+# ------------------------------------------------------------------------------------------
+class ResultsTab(QtWidgets.QWidget):
+    HIST = [('length', 'Body length', 'len', 'both'), ('straightness', 'Straightness', '0-1', 'both'),
+            ('compactness', 'Compactness', '0-1', 'all'), ('coiling', 'Coiling', 'turns', 'all'),
+            ('head_speed', 'Head speed', 'speed', 'head'), ('tail_speed', 'Tail speed', 'speed', 'tail'),
+            ('head_angle', 'Head angle', 'deg', 'head'), ('tail_angle', 'Tail angle', 'deg', 'tail')]
+    BINS = ['length', 'straightness', 'compactness', 'coiling', 'head_speed', 'tail_speed', 'centroid_speed',
+            'head_angle', 'head_seen', 'tail_seen']
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.state = None
+        lay = QtWidgets.QVBoxLayout(self)
+        self.lbl = QtWidgets.QLabel('Open a recording on the Tracking tab.')
+        self.lbl.setWordWrap(True)
+        lay.addWidget(self.lbl)
+        top = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
+        self.summary = _table(['Measure', 'Value', 'Unit'])
+        self.summary.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
+        top.addWidget(self.summary)
+        self.gw = pg.GraphicsLayoutWidget()
+        self.hplots = {}
+        for k, (key, title, kind, who) in enumerate(self.HIST):
+            p = self.gw.addPlot(row=k // 4, col=k % 4)
+            p.setMouseEnabled(x=False, y=False)
+            p.setMenuEnabled(False)
+            p.showGrid(y=True, alpha=0.15)
+            p.getAxis('left').enableAutoSIPrefix(False)
+            if k % 4 == 0:
+                p.setLabel('left', '% of time')
+            self.hplots[key] = p
+        top.addWidget(self.gw)
+        top.setSizes([520, 900])
+        lay.addWidget(top, 3)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QLabel('Over time, in bins of'))
+        self.spin_bin = QtWidgets.QSpinBox(minimum=5, maximum=3600, value=60)
+        self.spin_bin.setSuffix(' s')
+        self.spin_bin.valueChanged.connect(lambda: self.refresh())
+        row.addWidget(self.spin_bin)
+        row.addStretch(1)
+        b = QtWidgets.QPushButton('Export this table (CSV)…')
+        b.clicked.connect(self.export_bins)
+        row.addWidget(b)
+        lay.addLayout(row)
+        self.bins = _table(['Time'])
+        lay.addWidget(self.bins, 2)
+
+    def refresh(self, M=None, sel=None, exclude=None, fps=None, rows=None, name=None, note=''):
+        if M is not None:
+            self.state = dict(M=M, sel=sel, exclude=exclude, fps=fps, rows=rows, name=name, note=note)
+        st = self.state
+        if st is None:
+            return
+        M, sel, exc, fps, u = st['M'], st['sel'], st['exclude'], st['fps'], st['M']['unit']
+        self.lbl.setText(f"<b>{st['name']}</b> &nbsp; {st['note']}")
+        self.summary.setRowCount(len(st['rows']))
+        for r, row in enumerate(st['rows']):
+            for c, v in enumerate(row):
+                self.summary.setItem(r, c, QtWidgets.QTableWidgetItem(str(v)))
+        self.summary.resizeColumnToContents(1)
+        s = sel & M['valid'] & ~exc
+        who = dict(all=s, head=s & ~M['head_hidden'], tail=s & ~M['tail_hidden'],
+                   both=s & ~M['head_hidden'] & ~M['tail_hidden'])
+        for key, title, kind, w in self.HIST:
+            p = self.hplots[key]
+            p.clear()
+            x = np.asarray(M[key], float)[who[w]]
+            x = x[np.isfinite(x)]
+            cond = {'both': 'both tips seen', 'head': 'head tip seen', 'tail': 'tail tip seen', 'all': 'all frames'}[w]
+            p.setTitle(f'{title} ({unit_of(kind, u)})<br><span style="color:#56637a">{cond}, n = {len(x)}</span>', size='9pt')
+            if len(x) < 5:
+                continue
+            lo, hi = (0, 1) if kind == '0-1' else np.percentile(x, [0.5, 99.5])
+            if hi <= lo:
+                hi = lo + 1
+            h, e = np.histogram(x, bins=40, range=(lo, hi))
+            p.addItem(pg.BarGraphItem(x0=e[:-1], x1=e[1:], height=100 * h / len(x),
+                                      brush=(70, 130, 200), pen=pg.mkPen('w', width=0.5)))
+            p.addItem(pg.InfiniteLine(np.median(x), pen=pg.mkPen((200, 60, 40), width=1.5)))
+        # per time bin
+        t = np.arange(len(sel)) / fps
+        fr = np.flatnonzero(sel)
+        heads = ['Time (s)', 'Frames analysed'] + [f'{LABEL[k].replace(", median", "")} ({unit_of(dict((a, c) for a, b, c in KEYS)[k], u)})'
+                                                    for k in self.BINS]
+        self.bins.setColumnCount(len(heads))
+        self.bins.setHorizontalHeaderLabels(heads)
+        self.bin_rows = []
+        if len(fr):
+            w = self.spin_bin.value()
+            a0, a1 = t[fr[0]], t[fr[-1]]
+            for b0 in np.arange(a0, a1, w):
+                m = sel & (t >= b0) & (t < b0 + w)
+                v = key_values(M, m, fps, exc)
+                self.bin_rows.append([f'{b0:.0f}–{min(b0 + w, a1):.0f}', str(v['frames'])] + [_fmt(v[k]) for k in self.BINS])
+        self.bins.setRowCount(len(self.bin_rows))
+        for r, row in enumerate(self.bin_rows):
+            for c, v in enumerate(row):
+                self.bins.setItem(r, c, QtWidgets.QTableWidgetItem(v))
+        self.bins.resizeColumnsToContents()
+        self.bin_heads = heads
+
+    def export_bins(self):
+        if self.state is None:
+            return
+        fn, _ = QtWidgets.QFileDialog.getSaveFileName(self, 'Export table', f"{self.state['name']}_bins.csv", 'CSV (*.csv)')
+        if fn:
+            with open(fn, 'w', encoding='utf-8') as fh:
+                fh.write(','.join(f'"{h}"' for h in self.bin_heads) + '\n')
+                for row in self.bin_rows:
+                    fh.write(','.join(f'"{v}"' for v in row) + '\n')
+
+
+# ------------------------------------------------------------------------------------------
+class CompareTab(QtWidgets.QWidget):
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.recs = []
+        self._busy = False
+        lay = QtWidgets.QVBoxLayout(self)
+        info = QtWidgets.QLabel('Add tracked recordings (their project files). Each one is summarised with the analysis '
+                                'range, exclusion setting and calibration saved in its project. Type a group name '
+                                '(for example control / treated) in the Group column to compare groups.')
+        info.setWordWrap(True)
+        lay.addWidget(info)
+        row = QtWidgets.QHBoxLayout()
+        for text, fn in (('Add recordings…', self.add_files), ('Add the open recording', self.add_current),
+                         ('Remove selected', self.remove_selected), ('Save list…', self.save_list),
+                         ('Load list…', self.load_list), ('Export table (CSV)…', self.export_csv)):
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        row.addStretch(1)
+        lay.addLayout(row)
+        split = QtWidgets.QSplitter(QtCore.Qt.Vertical)
+        self.table = QtWidgets.QTableWidget(0, 2 + len(KEYS))
+        self.table.verticalHeader().setVisible(False)
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.table.itemChanged.connect(self._edited)
+        split.addWidget(self.table)
+        bottom = QtWidgets.QWidget()
+        bl = QtWidgets.QHBoxLayout(bottom)
+        left = QtWidgets.QVBoxLayout()
+        self.cmb = QtWidgets.QComboBox()
+        for k, l, _ in KEYS:
+            self.cmb.addItem(l, k)
+        self.cmb.setCurrentIndex(6)
+        self.cmb.currentIndexChanged.connect(self.replot)
+        left.addWidget(QtWidgets.QLabel('Measure to plot'))
+        left.addWidget(self.cmb)
+        self.stats = QtWidgets.QLabel('')
+        self.stats.setWordWrap(True)
+        self.stats.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        left.addWidget(self.stats)
+        left.addStretch(1)
+        lw = QtWidgets.QWidget()
+        lw.setLayout(left)
+        lw.setMaximumWidth(380)
+        bl.addWidget(lw)
+        self.plot = pg.PlotWidget()
+        self.plot.setMouseEnabled(x=False, y=False)
+        self.plot.setMenuEnabled(False)
+        self.plot.showGrid(y=True, alpha=0.15)
+        self.plot.getAxis('left').enableAutoSIPrefix(False)
+        bl.addWidget(self.plot, 1)
+        split.addWidget(bottom)
+        split.setSizes([380, 420])
+        lay.addWidget(split, 1)
+        self._fill()
+
+    # ---- list management -----------------------------------------------------------------
+    def _add(self, fn, name=None, group=''):
+        try:
+            r = load_light(fn)
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(self, 'Wriggle', f'Could not read {os.path.basename(fn)}:\n{e}')
+            return
+        r['name'], r['group'] = name or r['name'], group
+        self.recs = [x for x in self.recs if os.path.abspath(x['path']) != os.path.abspath(fn)] + [r]
+
+    def add_files(self):
+        fns, _ = QtWidgets.QFileDialog.getOpenFileNames(self, 'Add recordings', '', 'Wriggle project (*.npz)')
+        for fn in fns:
+            self._add(fn)
+        self._fill()
+
+    def add_current(self):
+        w = self.win
+        if w.tr is None or not w.project_fn:
+            return
+        w.save_project(quiet=True)
+        old = {os.path.abspath(r['path']): r for r in self.recs}.get(os.path.abspath(w.project_fn))
+        self._add(w.project_fn, old['name'] if old else None, old['group'] if old else '')
+        self._fill()
+
+    def remove_selected(self):
+        rows = sorted({i.row() for i in self.table.selectedIndexes()}, reverse=True)
+        for r in rows:
+            if r < len(self.recs):
+                self.recs.pop(r)
+        self._fill()
+
+    def save_list(self):
+        fn, _ = QtWidgets.QFileDialog.getSaveFileName(self, 'Save list', 'comparison.json', 'Comparison (*.json)')
+        if fn:
+            json.dump([dict(path=r['path'], name=r['name'], group=r['group']) for r in self.recs],
+                      open(fn, 'w', encoding='utf-8'), indent=1)
+
+    def load_list(self, _=None, fn=None):
+        if fn is None:
+            fn, _ = QtWidgets.QFileDialog.getOpenFileName(self, 'Load list', '', 'Comparison (*.json)')
+        if not fn:
+            return
+        missing = []
+        for e in json.load(open(fn, encoding='utf-8')):
+            if os.path.exists(e['path']):
+                self._add(e['path'], e.get('name'), e.get('group', ''))
+            else:
+                missing.append(e['path'])
+        self._fill()
+        if missing:
+            QtWidgets.QMessageBox.information(self, 'Wriggle', 'Not found:\n' + '\n'.join(missing))
+
+    # ---- display ---------------------------------------------------------------------------
+    def _unit(self):
+        us = {r['unit'] for r in self.recs}
+        return us.pop() if len(us) == 1 else ('px' if not us else 'mixed')
+
+    def _fill(self):
+        self._busy = True
+        u = self._unit()
+        self.table.setHorizontalHeaderLabels(['Recording', 'Group'] + [f'{l}\n({unit_of(k, u)})' for _, l, k in KEYS])
+        self.table.setRowCount(len(self.recs))
+        for r, rec in enumerate(self.recs):
+            self.table.setItem(r, 0, QtWidgets.QTableWidgetItem(rec['name']))
+            self.table.setItem(r, 1, QtWidgets.QTableWidgetItem(rec['group']))
+            for c, (k, _, _) in enumerate(KEYS):
+                it = QtWidgets.QTableWidgetItem(_fmt(rec['vals'][k]))
+                it.setFlags(it.flags() & ~QtCore.Qt.ItemIsEditable)
+                it.setToolTip(f"{rec['path']}\nrange {rec['range'][0]:.0f}–{rec['range'][1]:.0f} s, "
+                              f"exclusion: {rec['exclusion']}, unit: {rec['unit']}")
+                self.table.setItem(r, 2 + c, it)
+        self.table.resizeColumnsToContents()
+        self._busy = False
+        self.replot()
+
+    def _edited(self, it):
+        if self._busy or it.row() >= len(self.recs):
+            return
+        if it.column() == 0:
+            self.recs[it.row()]['name'] = it.text()
+        elif it.column() == 1:
+            self.recs[it.row()]['group'] = it.text().strip()
+        self.replot()
+
+    def replot(self):
+        self.plot.clear()
+        key = self.cmb.currentData()
+        kind = dict((a, c) for a, b, c in KEYS)[key]
+        u = self._unit()
+        self.plot.setLabel('left', f'{LABEL[key]} ({unit_of(kind, u)})')
+        if not self.recs:
+            self.stats.setText('No recordings yet.')
+            return
+        groups = []
+        for r in self.recs:
+            g = r['group'] or '(no group)'
+            if g not in groups:
+                groups.append(g)
+        txt = []
+        if u == 'mixed' and kind in ('len', 'speed'):
+            txt.append('<b>Some recordings are calibrated in mm and others are not: lengths and speeds are not comparable.</b>')
+        rng = np.random.default_rng(0)
+        data = []
+        for gi, g in enumerate(groups):
+            recs = [r for r in self.recs if (r['group'] or '(no group)') == g]
+            v = np.array([r['vals'][key] for r in recs], float)
+            ok = np.isfinite(v)
+            data.append(v[ok])
+            x = gi + rng.uniform(-0.12, 0.12, len(v))
+            self.plot.plot(x[ok], v[ok], pen=None, symbol='o', symbolSize=9, symbolBrush=pg.intColor(gi, max(len(groups), 3)),
+                           symbolPen=pg.mkPen('k', width=0.5))
+            if ok.any():
+                m, sd = float(np.mean(v[ok])), float(np.std(v[ok], ddof=1)) if ok.sum() > 1 else 0.0
+                self.plot.plot([gi - 0.25, gi + 0.25], [m, m], pen=pg.mkPen('k', width=2))
+                if sd:
+                    self.plot.addItem(pg.ErrorBarItem(x=np.array([gi]), y=np.array([m]), height=2 * sd, beam=0.15, pen=pg.mkPen('k')))
+                txt.append(f'{g}: n = {int(ok.sum())}, mean {_fmt(m)}' + (f' ± {_fmt(sd)} (SD)' if ok.sum() > 1 else ''))
+        self.plot.getAxis('bottom').setTicks([[(i, g) for i, g in enumerate(groups)]])
+        self.plot.setXRange(-0.6, len(groups) - 0.4, padding=0)
+        big = [d for d in data if len(d) >= 3]
+        if len(groups) >= 2 and len(big) == len(groups):
+            from scipy import stats
+            if len(groups) == 2:
+                p = stats.mannwhitneyu(data[0], data[1], alternative='two-sided').pvalue
+                txt.append(f'Mann–Whitney U test: p = {p:.3g}')
+            else:
+                txt.append(f'Kruskal–Wallis test: p = {stats.kruskal(*data).pvalue:.3g}')
+        elif len(groups) >= 2:
+            txt.append('A test needs at least 3 recordings in every group.')
+        self.stats.setText('<br>'.join(txt))
+
+    def export_csv(self):
+        fn, _ = QtWidgets.QFileDialog.getSaveFileName(self, 'Export table', 'wormtrack_comparison.csv', 'CSV (*.csv)')
+        if not fn:
+            return
+        u = self._unit()
+        with open(fn, 'w', encoding='utf-8') as fh:
+            fh.write(','.join(['"recording"', '"group"', '"project"', '"range_start_s"', '"range_end_s"', '"exclusion"', '"unit"']
+                              + [f'"{l} ({unit_of(k, u)})"' for _, l, k in KEYS]) + '\n')
+            for r in self.recs:
+                fh.write(','.join([f'"{r["name"]}"', f'"{r["group"]}"', f'"{r["path"]}"', f'{r["range"][0]:.2f}',
+                                   f'{r["range"][1]:.2f}', f'"{r["exclusion"]}"', f'"{r["unit"]}"']
+                                  + [f'{r["vals"][k]:.6g}' for k, _, _ in KEYS]) + '\n')

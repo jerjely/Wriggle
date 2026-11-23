@@ -1,0 +1,283 @@
+"""Per-frame body, head and tail metrics from centrelines (index 0 = head)."""
+import warnings
+import numpy as np
+from scipy.signal import find_peaks
+
+HEAD_FRAC = 0.08   # head segment = front 8 % of the body
+NECK_FRAC = 0.16   # neck point used as the head's base / body-frame reference
+
+
+def _ang(v):
+    return np.arctan2(v[..., 1], v[..., 0])
+
+
+def _wrap(a):
+    return (a + np.pi) % (2 * np.pi) - np.pi
+
+
+def _segments(valid):
+    idx = np.flatnonzero(np.diff(np.r_[0, valid.astype(int), 0]))
+    return list(zip(idx[::2], idx[1::2]))
+
+
+def _unwrap_deg(a):
+    """Unwrap a radian angle series with NaN gaps; each run centred near 0 deg."""
+    out = np.full_like(a, np.nan)
+    for s, e in _segments(np.isfinite(a)):
+        u = np.unwrap(a[s:e])
+        u -= 2 * np.pi * np.round(np.median(u) / (2 * np.pi))
+        out[s:e] = u
+    return np.degrees(out)
+
+
+def _end_angle(X, end_dir, axis_dir, ih, inn, mid):
+    """Angle of an end segment to the body axis, in degrees. The two directions alone give it
+    only up to a full turn; the bends of the body between them say which turn it is, so a
+    worm that curls its head right round reads e.g. 200 deg, and nothing depends on the
+    frames before. X[:, 0] is the end in question."""
+    raw = _wrap(end_dir - axis_dir)
+    with np.errstate(invalid='ignore'):
+        st = max(ih, 1)                                  # chords as long as the end segment
+        j = np.arange(0, mid + 1, st)
+        t = np.unwrap(_ang(X[:, j[:-1]] - X[:, j[1:]]), axis=1)       # directions pointing to the end
+        along = t[:, 0] - t[:, j[:-1] >= inn].mean(1)
+        out = raw + 2 * np.pi * np.round((along - raw) / (2 * np.pi))
+    return np.degrees(out)
+
+
+def _nanmovmean(x, w, axis=0):
+    if w <= 1:
+        return x
+    x = np.moveaxis(x, axis, 0)
+    v = np.isfinite(x)
+    xs = np.where(v, x, 0.0)
+    pad = [(w // 2, w - 1 - w // 2)] + [(0, 0)] * (x.ndim - 1)
+    cs = np.cumsum(np.pad(xs, pad), axis=0)
+    cn = np.cumsum(np.pad(v.astype(float), pad), axis=0)
+    cs = np.concatenate([np.zeros_like(cs[:1]), cs])
+    cn = np.concatenate([np.zeros_like(cn[:1]), cn])
+    s = cs[w:] - cs[:-w]
+    c = cn[w:] - cn[:-w]
+    out = np.where(v, s / np.maximum(c, 1), np.nan)
+    return np.moveaxis(out, 0, axis)
+
+
+def _speed(p, fps, k):
+    v = np.full(len(p), np.nan)
+    v[1:] = np.linalg.norm(np.diff(p, axis=0), axis=1) * fps / k
+    return v
+
+
+def compute(CL, fps, px_per_mm=None, width_px=72.0, smooth_s=0.2, ES=None, NC=None):
+    """CL: (frames, npts, 2) full-res px, NaN where untracked.
+    Returns dict of per-frame arrays. Units: mm if px_per_mm is given, else px."""
+    k = px_per_mm or 1.0
+    n = CL.shape[1]
+    w = max(1, int(round(smooth_s * fps)))
+    X = _nanmovmean(CL.astype(float), w, axis=0)       # light temporal smoothing
+    ih = int(round(HEAD_FRAC * (n - 1)))
+    inn = int(round(NECK_FRAC * (n - 1)))
+    mid = (n - 1) // 2
+
+    head_dir = _ang(X[:, 0] - X[:, ih])
+    tail_dir = _ang(X[:, -1] - X[:, -1 - ih])
+    body_h = _ang(X[:, inn] - X[:, mid])                # body axis pointing to the head
+    body_t = _ang(X[:, -1 - inn] - X[:, mid])           # body axis pointing to the tail
+    neck_h = _ang(X[:, ih] - X[:, inn])
+    neck_t = _ang(X[:, -1 - ih] - X[:, -1 - inn])
+
+    M = {}
+    M['length'] = np.linalg.norm(np.diff(CL, axis=1), axis=2).sum(1) / k
+    M['length'][~np.isfinite(CL[:, 0, 0])] = np.nan
+    # body shape, from the unsmoothed centreline
+    C = CL.astype(float)
+    Lpx = np.linalg.norm(np.diff(C, axis=1), axis=2).sum(1)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        # straightness: head-to-tail distance / body length (1 = stretched out, 0 = ends together)
+        M['straightness'] = np.linalg.norm(C[:, 0] - C[:, -1], axis=1) / Lpx
+        # compactness: 1 - spread of the body about its centre relative to a straight body of
+        # the same length (0 = stretched out, higher = more balled up)
+        rg = np.sqrt(((C - C.mean(1, keepdims=True)) ** 2).sum(2).mean(1))
+        ref = Lpx * np.sqrt((n + 1) / (12.0 * (n - 1)))     # same number of points on a straight line
+        M['compactness'] = np.clip(1.0 - rg / ref, 0, 1)
+    # coiling: how many full turns the body makes in total (all bends added up, whatever
+    # their direction). 0 = straight, 0.5 = a U, 1 = one closed loop, 2 = a double coil.
+    Cs = _nanmovmean(C, 5, axis=1)
+    d = np.diff(Cs[:, 2:-2], axis=1)
+    ang = np.arctan2(d[..., 1], d[..., 0])
+    turn = np.abs(_wrap(np.diff(ang, axis=1)))
+    # the two ends are left out of the sum (their direction is noisy); scale up for them
+    M['coiling'] = np.where(np.isfinite(C[:, 0, 0]),
+                            np.nansum(turn, axis=1) / (2 * np.pi) * (n - 1) / (n - 5), np.nan)
+    M['head_angle'] = _end_angle(X, head_dir, body_h, ih, inn, mid)
+    M['tail_angle'] = _end_angle(X[:, ::-1], tail_dir, body_t, ih, inn, n - 1 - mid)
+    M['head_bend'] = np.degrees(_wrap(head_dir - neck_h))
+    M['tail_bend'] = np.degrees(_wrap(tail_dir - neck_t))
+    M['head_speed'] = _speed(X[:, 0], fps, k)
+    M['tail_speed'] = _speed(X[:, -1], fps, k)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)
+        M['centroid_speed'] = _speed(np.nanmean(X, axis=1), fps, k)
+    M['head_rel_speed'] = _speed(X[:, 0] - X[:, inn], fps, k)
+    M['tail_rel_speed'] = _speed(X[:, -1] - X[:, -1 - inn], fps, k)
+    thr = 0.6 * width_px
+    q1, q3 = int(0.25 * n), int(0.75 * n)
+    dh = np.linalg.norm(CL[:, q1:] - CL[:, :1], axis=2).min(1)
+    dt = np.linalg.norm(CL[:, :q3] - CL[:, -1:], axis=2).min(1)
+    M['head_hidden'] = dh < thr
+    M['tail_hidden'] = dt < thr
+    if ES is not None:
+        # image-based test (see tracker.end_state): an end counts as visible only when
+        # it is a free tip of the silhouette - background ahead of it, nothing unexplained
+        # beside it. Otherwise its position is where the model stopped, not where it is.
+        for nm, (iu, ic) in (('head', (0, 1)), ('tail', (2, 3))):
+            have = np.isfinite(ES[:, ic])
+            free = (ES[:, iu] < 1.0) & (ES[:, ic] < 0.15)
+            M[f'{nm}_hidden'] = np.where(have, ~free, M[f'{nm}_hidden'])
+    if NC is not None:
+        # network evidence: an end also counts as seen when the network found a tip there,
+        # even if it lies on or along the body
+        for j, nm in enumerate(('head', 'tail')):
+            have = np.isfinite(NC[:, j])
+            M[f'{nm}_hidden'] = np.where(have, M[f'{nm}_hidden'] & ~(NC[:, j] >= 0.5),
+                                         M[f'{nm}_hidden'])
+    M['valid'] = np.isfinite(CL[:, 0, 0])
+    M['unit'] = 'mm' if px_per_mm else 'px'
+    return M
+
+
+def sweeps(angle, fps, prominence=20.0):
+    sm = _nanmovmean(angle, max(1, int(fps / 3)))
+    s = np.nan_to_num(sm, nan=np.nanmedian(sm) if np.isfinite(sm).any() else 0)
+    p1, _ = find_peaks(s, prominence=prominence, distance=int(fps / 2))
+    p2, _ = find_peaks(-s, prominence=prominence, distance=int(fps / 2))
+    return np.sort(np.r_[p1, p2])
+
+
+def exclusion_mask(M, mode):
+    """mode: 'none' | 'head' | 'tail' | 'either' -> frames to leave out."""
+    if mode == 'head':
+        return M['head_hidden'].copy()
+    if mode == 'tail':
+        return M['tail_hidden'].copy()
+    if mode == 'either':
+        return M['head_hidden'] | M['tail_hidden']
+    return np.zeros_like(M['valid'])
+
+
+def summarize(M, sel, fps, exclude=None):
+    """Summary rows (name, value, unit) for frames where sel & valid & ~exclude."""
+    u = M['unit']
+    s0 = sel & M['valid']
+    n0 = int(s0.sum())
+    if exclude is None:
+        exclude = np.zeros_like(s0)
+    s = s0 & ~exclude
+    nf = int(s.sum())
+    rows = [('Frames in range', f'{n0}', ''),
+            ('Head tip seen', f"{100 * (~M['head_hidden'][s0]).mean():.0f}" if n0 else '–', '% of range'),
+            ('Tail tip seen', f"{100 * (~M['tail_hidden'][s0]).mean():.0f}" if n0 else '–', '% of range'),
+            ('Both ends seen', f"{100 * (~(M['head_hidden'] | M['tail_hidden'])[s0]).mean():.0f}"
+             if n0 else '–', '% of range'),
+            ('Frames excluded', f'{n0 - nf}', ''),
+            ('Frames analysed', f'{nf}', ''), ('Duration analysed', f'{nf / fps:.1f}', 's')]
+    if nf < 2:
+        return rows
+    dur = nf / fps
+
+    def med(x, m):
+        x = x[m]
+        x = x[np.isfinite(x)]
+        return np.median(x) if len(x) else np.nan
+
+    def p95(x, m):
+        x = x[m]
+        x = x[np.isfinite(x)]
+        return np.percentile(x, 95) if len(x) else np.nan
+
+    hv, tv = s & ~M['head_hidden'], s & ~M['tail_hidden']
+    both = hv & tv
+    rows += [
+        ('Straightness, median (both ends seen)', f"{med(M['straightness'], both):.2f}", '0-1'),
+        ('Straightness, 5–95 % (both ends seen)',
+         (f"{np.nanpercentile(M['straightness'][both], 5):.2f}–"
+          f"{np.nanpercentile(M['straightness'][both], 95):.2f}") if both.any() else '–', '0-1'),
+        ('Coiling, median', f"{med(M['coiling'], s):.2f}", 'turns'),
+        ('Coiling, 5–95 %', f"{np.nanpercentile(M['coiling'][s], 5):.2f}–"
+                            f"{np.nanpercentile(M['coiling'][s], 95):.2f}", 'turns'),
+        ('Compactness, median', f"{med(M['compactness'], s):.2f}", '0-1'),
+        ('Compactness, 5–95 %', f"{np.nanpercentile(M['compactness'][s], 5):.2f}–"
+                                f"{np.nanpercentile(M['compactness'][s], 95):.2f}", '0-1'),
+    ]
+    rows += [
+        ('Body length, median', f"{med(M['length'], s):.2f}", u),
+        ('Body length, median (both ends seen)',
+         f"{med(M['length'], s & ~M['head_hidden'] & ~M['tail_hidden']):.2f}", u),
+        ('Body length, 5–95 %', f"{np.nanpercentile(M['length'][s], 5):.2f}–"
+                                f"{np.nanpercentile(M['length'][s], 95):.2f}", u),
+        ('|Head angle|, median (tip seen)', f"{med(np.abs(M['head_angle']), hv):.0f}", 'deg'),
+        ('|Tail angle|, median (tip seen)', f"{med(np.abs(M['tail_angle']), tv):.0f}", 'deg'),
+        ('Head speed, median (tip seen)', f"{med(M['head_speed'], hv):.2f}", f'{u}/s'),
+        ('Tail speed, median (tip seen)', f"{med(M['tail_speed'], tv):.2f}", f'{u}/s'),
+        ('Head speed, 95th pct', f"{p95(M['head_speed'], hv):.2f}", f'{u}/s'),
+        ('Tail speed, 95th pct', f"{p95(M['tail_speed'], tv):.2f}", f'{u}/s'),
+        ('Head speed rel. to body, median', f"{med(M['head_rel_speed'], hv):.2f}", f'{u}/s'),
+        ('Tail speed rel. to body, median', f"{med(M['tail_rel_speed'], tv):.2f}", f'{u}/s'),
+        ('Centroid speed, median', f"{med(M['centroid_speed'], s):.2f}", f'{u}/s'),
+    ]
+    for nm in ('head', 'tail'):
+        a = np.where(s, M[f'{nm}_angle'], np.nan)
+        rows.append((f'{nm.capitalize()} sweeps (>20°)', f'{len(sweeps(a, fps)) / dur * 60:.1f}',
+                     '/min'))
+    return rows
+
+
+COLUMNS = ['length', 'straightness', 'compactness', 'coiling', 'head_angle', 'tail_angle', 'head_bend', 'tail_bend', 'head_speed',
+           'tail_speed', 'head_rel_speed', 'tail_rel_speed', 'centroid_speed',
+           'head_hidden', 'tail_hidden']
+
+
+def validate(CL, frames, head, tail, width_px, px_per_mm=None, hidden=None):
+    """Compare manual clicks with the track. frames: (n,), head/tail: (n, 2) full-res px
+    (NaN = end not visible / skipped). Returns (rows, per-frame dict)."""
+    k = px_per_mm or 1.0
+    u = 'mm' if px_per_mm else 'px'
+    frames = np.asarray(frames, int)
+    H, T = CL[frames, 0].astype(float), CL[frames, -1].astype(float)
+    hc, tc = np.asarray(head, float), np.asarray(tail, float)
+    d = lambda a, b: np.linalg.norm(a - b, axis=1)
+    hh, ht, tt, th = d(hc, H), d(hc, T), d(tc, T), d(tc, H)
+    both = np.isfinite(hh) & np.isfinite(tt)
+    onlyh = np.isfinite(hh) & ~np.isfinite(tt)
+    onlyt = np.isfinite(tt) & ~np.isfinite(hh)
+    ident = np.full(len(frames), np.nan)
+    ident[both] = (hh + tt)[both] <= (ht + th)[both]
+    ident[onlyh] = hh[onlyh] <= ht[onlyh]
+    ident[onlyt] = tt[onlyt] <= th[onlyt]
+    tracked = np.isfinite(H[:, 0])
+    ident[~tracked] = np.nan
+    n = int(np.isfinite(ident).sum())
+    rows = [('Validation: frames scored', f'{n}', '')]
+    if n:
+        ok = ident == 1
+        rows.append(('Validation: head/tail identity correct', f'{100 * np.nanmean(ident):.0f}',
+                     f'% ({int(np.nansum(ident))}/{n})'))
+        for nm, e in (('head', hh), ('tail', tt)):
+            m = np.isfinite(e) & ok
+            if m.any():
+                rows += [(f'Validation: {nm} position error, median', f'{np.median(e[m]) / k:.2f}', u),
+                         (f'Validation: {nm} position error, 90th pct',
+                          f'{np.percentile(e[m], 90) / k:.2f}', u),
+                         (f'Validation: {nm} within one body width',
+                          f'{100 * np.mean(e[m] <= width_px):.0f}', f'% of {int(m.sum())}')]
+    if hidden is not None and n:
+        # does the "tip seen" flag tell good positions from bad ones?
+        for nm, e, hid in (('head', hh, hidden[0][frames]), ('tail', tt, hidden[1][frames])):
+            for lab, m in (('seen', ~hid), ('not seen', hid)):
+                m = m & np.isfinite(e) & (ident == 1)
+                if m.any():
+                    rows.append((f'Validation: {nm} within one body width, tip {lab}',
+                                 f'{100 * np.mean(e[m] <= width_px):.0f}', f'% of {int(m.sum())}'))
+    err = np.fmax(np.where(ident == 1, hh, ht), np.where(ident == 1, tt, th))
+    bad = (ident == 0) | (err > width_px)
+    return rows, dict(ident=ident, head_err=hh, tail_err=tt, bad=bad & tracked)

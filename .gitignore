@@ -1,0 +1,37 @@
+# --- build output ---
+build/
+dist/
+release/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv*/
+env_name.txt
+
+# --- data, recordings, results, trained networks (never commit) ---
+*.avi
+*.mp4
+*.mov
+*.mkv
+*.npz
+*.npy
+*.pt
+*.pkl
+*.csv
+*.xlsx
+*.zip
+train_preview_*.jpg
+wormnet_preview*.jpg
+data/
+results/
+recordings/
+videos/
+
+# --- OS / editor ---
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.ipynb_checkpoints/
+*.log
