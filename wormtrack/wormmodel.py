@@ -13,6 +13,7 @@ chain is fitted to the binary body mask by minimising
 Because the model is a 1-D chain that may cross itself, overlaps and loops are
 handled naturally, and head/tail identity is carried by temporal continuity.
 """
+import cv2
 import numpy as np
 from scipy import ndimage as ndi
 from scipy.optimize import minimize
@@ -65,28 +66,69 @@ def tip_kinds(t, thr=0.25):
     return np.where((h > 2 * tl) & (h >= thr), 1, np.where((tl > 2 * h) & (tl >= thr), -1, 0))
 
 
+def _dist(P, X):
+    """Distances from every point of P (M, 2) to every point of X (n, 2): (M, n).
+    (Same numbers as np.sqrt(((P[:, None] - X[None]) ** 2).sum(-1)), in a quarter of the time:
+    this is where the tracker spends most of its time.)"""
+    dx = P[:, 0:1] - X[:, 0]
+    dy = P[:, 1:2] - X[:, 1]
+    dx *= dx
+    dy *= dy
+    dx += dy
+    return np.sqrt(dx, out=dx)
+
+
+def _add_at(g, k, c):
+    """np.add.at(g, k, c) for g (n, 2), in the same order of additions, but much faster."""
+    n = len(g)
+    idx = np.concatenate([np.arange(n), k])
+    g[:, 0] = np.bincount(idx, np.concatenate([g[:, 0], c[:, 0]]), minlength=n)
+    g[:, 1] = np.bincount(idx, np.concatenate([g[:, 1], c[:, 1]]), minlength=n)
+
+
 class WormModel:
     def __init__(self, n=50, R=9.0, L0=None,
                  w_cov=2.5, w_in=1.0, w_eq=4.0, w_len=0.05, w_bend=2.0, w_temp=0.05,
                  inside_frac=0.6, stride=2):
         self.n, self.R, self.L0 = n, R, L0
         self.r = radius_profile(n, R)
+        self.rprof = None         # measured half-width along the body (see set_profile)
         self.w = dict(cov=w_cov, inside=w_in, eq=w_eq, len=w_len, bend=w_bend, temp=w_temp)
         self.inside_frac, self.stride = inside_frac, stride
         self.w_tip = 0.5
         self._tips = {}
         self._net = None          # network evidence for the current frame (see nethelper)
         self.w_mid = 1.0
+        self.w_ridge = 3.0
+        self.coiled = False       # the body lies on itself (set per frame by the tracker): then the
+                                  # network's trace leads, and the line may bend as tightly as it does
+        self.w_fold = 0.0         # against the line doubling straight back on itself (off: not yet
+                                  # shown to help; see the fold term in energy())
+
+    def set_profile(self, rprof):
+        """Use a measured half-width along the body (n values, head to tail) instead of the
+        same width everywhere. For a worm that is clearly thicker in one part than in the rest:
+        with one width for all of it the thick part is never covered by the line, and the fit
+        makes up for that by doubling the line back on itself."""
+        if rprof is None or len(rprof) != self.n or not np.all(np.isfinite(rprof)):
+            self.rprof, self.r = None, radius_profile(self.n, self.R)
+            return
+        self.rprof = np.asarray(rprof, float)
+        self.r = np.maximum(self.rprof, 0.35 * self.R)
 
     def set_net(self, net):
         self._net = net if (net is not None and len(net['pts']) > 10) else None
+        if self._net is not None:                      # the body trace as a ridge to stay on
+            rd = cv2.GaussianBlur(np.clip(self._net['mid'], 0, 1).astype(np.float64), (0, 0), 1.2)
+            gy, gx = np.gradient(rd)
+            self._ridge = (rd, gx, gy)
+            self._ridge3 = np.stack([rd, gx, gy])
 
     def mid_quality(self, X):
         """Fraction of the network's midline that the model curve runs along."""
         if self._net is None:
             return np.nan
-        P = self._net['pts']
-        D = np.sqrt(((P[:, None, :] - X[None]) ** 2).sum(-1)).min(1)
+        D = _dist(self._net['pts'], X).min(1)
         return float(np.mean(D <= 0.8 * self.R))
 
     # ---- per-frame field preparation -------------------------------------------------
@@ -98,10 +140,19 @@ class WormModel:
         ys, xs = np.nonzero(mask[::self.stride, ::self.stride])
         P = np.c_[xs * self.stride, ys * self.stride].astype(float)
         self._S, self._gx, self._gy, self._P = S, gx, gy, P
+        self._S3 = np.stack([S, gx, gy])
         self._mask = mask
 
     def _sample(self, img, X):
         return ndi.map_coordinates(img, [X[:, 1], X[:, 0]], order=1, mode='nearest')
+
+    def _sample3(self, img3, X):
+        """Three maps of the same size sampled at the points X in one call (the same values
+        as three calls of _sample; the call itself is what costs time here)."""
+        n = len(X)
+        c = np.repeat(np.arange(3.0), n)
+        v = ndi.map_coordinates(img3, [c, np.tile(X[:, 1], 3), np.tile(X[:, 0], 3)], order=1, mode='nearest')
+        return v[:n], v[n:2 * n], v[2 * n:]
 
     # ---- energy and gradient -----------------------------------------------------------
     def energy(self, flat, Xprev):
@@ -111,16 +162,18 @@ class WormModel:
         E = 0.0
 
         # inside term
-        s = self._sample(self._S, X) + self.inside_frac * self.r
+        sS, sgx, sgy = self._sample3(self._S3, X)
+        s = sS + self.inside_frac * self.r
         a = np.maximum(s, 0)
         E += w['inside'] * np.sum(a ** 2) / (n * R2)
         gs = 2 * a / (n * R2) * w['inside']
-        g[:, 0] += gs * self._sample(self._gx, X)
-        g[:, 1] += gs * self._sample(self._gy, X)
+        g[:, 0] += gs * sgx
+        g[:, 1] += gs * sgy
 
         # coverage term
         P = self._P
-        D = np.sqrt(((P[:, None, :] - X[None]) ** 2).sum(-1)) + 1e-9
+        D = _dist(P, X)
+        D += 1e-9
         Dr = D - self.r[None]
         k = np.argmin(Dr, axis=1)
         m = np.arange(len(P))
@@ -128,7 +181,7 @@ class WormModel:
         M = max(len(P), 1)
         E += w['cov'] * np.sum(e ** 2) / (M * R2)
         coef = (2 * e / (M * R2) * w['cov'] / D[m, k])[:, None] * (X[k] - P)
-        np.add.at(g, k, coef)
+        _add_at(g, k, coef)
 
         # spacing + length
         d = np.diff(X, axis=0)
@@ -147,22 +200,49 @@ class WormModel:
         # bending
         B = X[:-2] - 2 * X[1:-1] + X[2:]
         lb = (self.L0 / (n - 1)) if self.L0 else mu
-        cb = w['bend'] / ((n - 2) * lb ** 2)
+        cb = w['bend'] / ((n - 2) * lb ** 2) * (0.3 if (self.coiled and self._net is not None) else 1.0)
         E += cb * np.sum(B ** 2)
         g[:-2] += 2 * cb * B
         g[1:-1] -= 4 * cb * B
         g[2:] += 2 * cb * B
 
+        # no sharp fold-back: points a few steps apart along the line must not lie on top of
+        # each other. A body can lie beside itself or cross itself further along, but it cannot
+        # reverse within less than its own width; a line that does is spare length being
+        # tucked away (seen when the worm shortens).
+        if self.w_fold > 0:
+            d0 = 0.9 * self.R
+            for k in (3, 4, 5, 6):
+                dv = X[k:] - X[:-k]
+                dk = np.linalg.norm(dv, axis=1) + 1e-9
+                ek = np.maximum(d0 - dk, 0)
+                if ek.any():
+                    E += self.w_fold * np.sum(ek ** 2) / R2
+                    c = (2 * self.w_fold * ek / (R2 * dk))[:, None] * dv
+                    g[k:] -= c
+                    g[:-k] += c
+
         # network midline: every midline pixel should have the model curve running along it
         if self._net is not None and self.w_mid > 0:
             P2 = self._net['pts']
-            D2 = np.sqrt(((P2[:, None, :] - X[None]) ** 2).sum(-1)) + 1e-9
+            D2 = _dist(P2, X)
+            D2 += 1e-9
             k2 = np.argmin(D2, axis=1)
             m2 = np.arange(len(P2))
             e2 = np.maximum(D2[m2, k2] - 0.6 * self.R, 0)
             E += self.w_mid * np.sum(e2 ** 2) / (len(P2) * R2)
             c2 = (2 * e2 / (len(P2) * R2) * self.w_mid / D2[m2, k2])[:, None] * (X[k2] - P2)
-            np.add.at(g, k2, c2)
+            _add_at(g, k2, c2)
+
+        # ... and the model curve should lie on the trace, not between two turns of a coil
+        if self._net is not None and self.w_ridge > 0:
+            srd, srgx, srgy = self._sample3(self._ridge3, X)
+            er = np.maximum(0.6 - srd, 0)
+            wr = self.w_ridge * (8.0 / 3.0 if self.coiled else 1.0)
+            E += wr * np.sum(er ** 2) / n
+            cr = -2 * wr * er / n
+            g[:, 0] += cr * srgx
+            g[:, 1] += cr * srgy
 
         # free-tip attraction (end points pulled onto uncovered skeleton endpoints)
         for idx, tip in getattr(self, '_tips', {}).items():
@@ -229,7 +309,8 @@ class WormModel:
         """coverage: fraction of mask inside the model tube;
         inside: fraction of centreline points inside the mask."""
         P = self._P
-        D = np.sqrt(((P[:, None, :] - X[None]) ** 2).sum(-1)) - self.r[None]
+        D = _dist(P, X)
+        D -= self.r[None]
         cov = float(np.mean(D.min(1) <= 1.5)) if len(P) else 0.0
         ins = float(np.mean(self._sample(self._S, X) < 0))
         return cov, ins
@@ -285,7 +366,7 @@ def longest_trail(sk):
         a, b = touch
         chain = _order_chain(set(map(tuple, pix)), node_xy[a])
         edges.append((a, b, chain, len(chain)))
-    if len(end_ids) < 1 or not edges:
+    if not edges:
         return None
     adj = {}
     for ei, (a, b, _, _) in enumerate(edges):
@@ -293,10 +374,11 @@ def longest_trail(sk):
         if b != a:
             adj.setdefault(b, []).append(ei)
     best = (0, None)
+    anyend = False       # second pass: the trail may stop anywhere (an end hidden in a coil)
 
     def dfs(node, used, length, route):
         nonlocal best
-        if node in end_ids and route and length > best[0]:
+        if (anyend or node in end_ids) and route and length > best[0]:
             best = (length, list(route))
         for ei in adj.get(node, []):
             if ei in used:
@@ -309,6 +391,10 @@ def longest_trail(sk):
 
     for s in end_ids:
         dfs(s, set(), 0, [])
+    if best[1] is None:                  # only one free end, or none: the worm is coiled up
+        anyend = True
+        for s in (end_ids or list(adj)):
+            dfs(s, set(), 0, [])
     if best[1] is None:
         return None
     pts = []
@@ -353,13 +439,20 @@ def score(model, X):
     return e
 
 
-def reroute(model, mask, X, q, judge=None, maxiter=200, min_gain=0.02):
+def path_length(X):
+    return float(np.linalg.norm(np.diff(X, axis=0), axis=1).sum())
+
+
+def reroute(model, mask, X, q, judge=None, maxiter=200, min_gain=0.02, ks=(0, 3, 6, 10, 15, 20),
+            Lmax=None):
     """Try re-routing an end to a body tip that the model does not reach.
     Without network evidence the tips are free ends of the outline skeleton; with it
     (model.set_net) they are the network's tip candidates, the path follows the network's
     midline, and a route also counts as better when it runs along more of that midline -
     which is what allows an end lying on or along the body to be followed.
     judge(Z) -> pattern match of a candidate (higher = better, NaN = unknown).
+    Lmax: a route longer than this is not a body (it has gone on along something else, such
+    as the dish wall) and is not taken.
     Returns (X, q, changed). Assumes model.prepare(mask) was called."""
     n, Rr = model.n, model.R
     net = model._net
@@ -416,22 +509,28 @@ def reroute(model, mask, X, q, judge=None, maxiter=200, min_gain=0.02):
             sides = (d1 < d0,)
         for flip in sides:
             Y = X[::-1] if flip else X
-            for k in (0, 3, 6, 10, 15, 20):
+            for k in ks:
                 try:
                     path = _geodesic(mask, tip, Y[k], cost)
                 except Exception:
                     continue
-                cand = resample(np.vstack([path, Y[k + 1:]]), n)
+                cand = np.vstack([path, Y[k + 1:]])
+                if Lmax is not None and path_length(cand) > 1.25 * Lmax and path_length(X) <= Lmax:
+                    continue                      # far too long before it is even fitted
+                cand = resample(cand, n)
                 model._tips = {0: tip}
                 res = minimize(model.energy, cand.ravel(), args=(None,), jac=True,
                                method='L-BFGS-B', options=dict(maxiter=maxiter))
                 model._tips = {}
                 Z = res.x.reshape(-1, 2)
+                if Lmax is not None and path_length(Z) > max(Lmax, path_length(X)):
+                    continue
                 e = score(model, Z)
-                gain = model.quality(Z)[0] >= q[0] + min_gain
+                cq = model.quality(Z)[0]
+                gain = cq >= q[0] + min_gain
                 lim = 0.97
                 if net is not None:
-                    mq, cq = model.mid_quality(Z), model.quality(Z)[0]
+                    mq = model.mid_quality(Z)
                     near = np.linalg.norm(Z[0] - tip) < 1.5 * Rr
                     gain = (gain or mq >= m0 + 0.03) and near and cq >= q[0] - 0.02
                     if strong.get(ti) and near and cq >= q[0] - 0.02 and mq >= m0 - 0.02:

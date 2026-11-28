@@ -14,6 +14,7 @@ import numpy as np
 import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from .tracker import measure_activity
 from .tracker import Tracker
 from .wormseg import SCALE
 from . import metrics as MX
@@ -225,6 +226,118 @@ class ExportVideoWorker(QtCore.QThread):
             self.done.emit(traceback.format_exc())
 
 
+class ActivityWorker(QtCore.QThread):
+    """Measures activity for a project that was tracked before this measure existed."""
+    progress = QtCore.Signal(int, int)
+    done = QtCore.Signal(object, str)
+
+    def __init__(self, job):
+        super().__init__()
+        self.job, self._stop = job, False
+
+    def stop(self):
+        self._stop = True
+
+    def run(self):
+        try:
+            ac = measure_activity(self.job, progress=lambda i, n: self.progress.emit(i, n),
+                                  stop_flag=lambda: self._stop)
+            self.done.emit(None if self._stop else ac, '')
+        except Exception:
+            self.done.emit(None, traceback.format_exc())
+
+
+TRAIN_DIR = os.path.join(os.path.expanduser('~'), 'Wriggle', 'training')
+TRAINED_NET = os.path.join(os.path.expanduser('~'), 'Wriggle', 'wormnet_trained.pt')
+
+
+def training_device():
+    """What PyTorch can train on here: 'cuda' (NVIDIA card), 'mps' (Apple silicon), 'cpu', or
+    None without PyTorch."""
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return 'cuda'
+        if torch.backends.mps.is_available():
+            return 'mps'
+        return 'cpu'
+    except Exception:
+        return None
+
+
+class PackWorker(QtCore.QThread):
+    """Builds the training pack of one project (the same pack as Export for Google Colab)."""
+    note = QtCore.Signal(str)
+    done = QtCore.Signal(str, str)           # pack file, error
+
+    def __init__(self, project, video, dest):
+        super().__init__()
+        self.a = (project, video, dest)
+
+    def run(self):
+        project, video, dest = self.a
+        try:
+            from wormnet import data as WD
+            os.makedirs(dest, exist_ok=True)
+            scale = 2
+            src = WD.Source(project, video, scale, log=lambda *a: None)
+            fn = os.path.join(dest, os.path.splitext(os.path.basename(project))[0] + f'_pack_s{scale}.npz')
+            WD.make_pack(src, fn, (1152 // scale) // 16 * 16, 600, log=lambda *a: self.note.emit(
+                'Building the training pack: ' + ' '.join(str(x) for x in a)))
+            self.done.emit(fn, '')
+        except Exception:
+            self.done.emit('', traceback.format_exc())
+
+
+class ColabExportWorker(QtCore.QThread):
+    """Copies everything a Colab run needs into one folder (and builds the training pack when
+    the project has hand labels)."""
+    note = QtCore.Signal(str)
+    done = QtCore.Signal(str, str)           # report, error
+
+    def __init__(self, dest, project, video, nets, pack):
+        super().__init__()
+        self.a = (dest, project, video, nets, pack)
+
+    def run(self):
+        import shutil
+        dest, project, video, nets, pack = self.a
+        try:
+            os.makedirs(dest, exist_ok=True)
+            lines = []
+
+            def put(src, label):
+                dst = os.path.join(dest, os.path.basename(src))
+                if os.path.abspath(src) == os.path.abspath(dst):
+                    lines.append(f'{label}: {os.path.basename(dst)} (already there)')
+                    return
+                if os.path.exists(dst) and os.path.getsize(dst) == os.path.getsize(src) and label == 'video':
+                    lines.append(f'{label}: {os.path.basename(dst)} (already there)')
+                    return
+                self.note.emit(f'Copying {os.path.basename(src)}…')
+                shutil.copy2(src, dst)
+                lines.append(f'{label}: {os.path.basename(dst)} ({os.path.getsize(dst) / 1e6:.0f} MB)')
+            put(project, 'project')
+            put(video, 'video')
+            for n in nets:
+                put(n, 'network')
+            nb = os.path.join(theme.RES, 'Wriggle_Colab.ipynb')
+            if os.path.exists(nb):
+                put(nb, 'notebook')
+            if pack:
+                self.note.emit('Building the training pack from your labels (a few minutes)…')
+                from wormnet import data as WD
+                scale = 2
+                src = WD.Source(project, video, scale, log=lambda *a: None)
+                fn = os.path.join(dest, os.path.splitext(os.path.basename(project))[0] + f'_pack_s{scale}.npz')
+                WD.make_pack(src, fn, (1152 // scale) // 16 * 16, 600, log=lambda *a: self.note.emit(
+                    'Building the training pack: ' + ' '.join(str(x) for x in a)))
+                lines.append(f'training pack: {os.path.basename(fn)} ({os.path.getsize(fn) / 1e6:.0f} MB)')
+            self.done.emit('\n'.join(lines), '')
+        except Exception:
+            self.done.emit('', traceback.format_exc())
+
+
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
@@ -239,6 +352,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.worker = None
         self.validating = False
         self.labelling = False
+        self.excl_ranges = []         # stretches left out of the analysis by hand: [first, last] frames
+        self.excl_start = None
+        self.excl_bands = []
         self.lab_frames = []          # frames with a hand-drawn body (training data)
         self.lab_pts = []             # one (k, 2) array per frame, full-res px, head first
         self.lab_queue = []
@@ -251,6 +367,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.val_head = np.zeros((0, 2))
         self.val_tail = np.zeros((0, 2))
         self.val_queue = []
+        self._val_hist = []
         self.val_res = None
         self.project_fn = None
         self._build_ui()
@@ -311,6 +428,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.vb.addItem(self.circle_item)
         self.cont_item = pg.PlotCurveItem(pen=pg.mkPen('w', width=1), connect='finite')
         self.cl_item = pg.PlotCurveItem(pen=pg.mkPen((0, 230, 255), width=2))
+        # what the network sees in this frame: its trace of the body and the tips it found
+        self.trace_item = pg.ScatterPlotItem(size=4, brush=pg.mkBrush(255, 215, 0), pen=None)
+        self.ntip_item = pg.ScatterPlotItem(size=18, symbol='o', brush=None)
         self.head_item = pg.ScatterPlotItem(size=11, brush=pg.mkBrush(*HEAD_C), pen=pg.mkPen('w'))
         self.tail_item = pg.ScatterPlotItem(size=11, brush=pg.mkBrush(*TAIL_C), pen=pg.mkPen('w'))
         self.click_item = pg.ScatterPlotItem(size=16, symbol='x', brush=pg.mkBrush(255, 230, 0),
@@ -327,7 +447,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.vb.addItem(self.calib_line)
         self.vhead_item = pg.ScatterPlotItem(size=16, symbol='+', pen=pg.mkPen(HEAD_C, width=3))
         self.vtail_item = pg.ScatterPlotItem(size=16, symbol='+', pen=pg.mkPen(TAIL_C, width=3))
-        for it in (self.cont_item, self.cl_item, self.head_item, self.tail_item, self.click_item,
+        for it in (self.cont_item, self.trace_item, self.ntip_item, self.cl_item, self.head_item, self.tail_item, self.click_item,
                    self.vhead_item, self.vtail_item):
             self.vb.addItem(it)
         self.info_text = pg.TextItem('', color=(255, 255, 255), anchor=(0, 0))
@@ -375,6 +495,14 @@ class MainWindow(QtWidgets.QMainWindow):
              '0 = in line with the body. Pale = tip not seen.'),
             ('speed', 'Speed',
              'Speed of the head tip (red), the tail tip (green) and the body centre (grey).'),
+            ('activity', 'Activity: % of the body that is in a new place compared with one second earlier',
+             'How much the animal moves, taken from its outline alone (not from the fitted line):\n'
+             'the share of the body outline that was not body one second before.\n'
+             '0 = lying still, 100 = moved away completely. Does not depend on the tips being found.'),
+            ('moved', 'Distance moved so far',
+             'Path of the centre of the body outline, added up from the start of the track.\n'
+             'Movements smaller than 3 % of the body length are ignored, so a worm that only trembles\n'
+             'in place stays flat. Taken from the outline, not from the fitted line.'),
             ('shape', 'Shape: straightness and compactness (0–1)',
              'Straightness (blue): head-to-tail distance / body length. 1 = stretched out, 0 = ends together.\n'
              'Compactness (orange): 0 = stretched out, higher = more balled up.'),
@@ -454,6 +582,8 @@ class MainWindow(QtWidgets.QMainWindow):
             'compact': ps.plot(pen=pg.mkPen((230, 130, 20), width=1.2), name='compactness',
                                connect='finite'),
             'coil': self.plots['coil'].plot(pen=pg.mkPen((120, 80, 170), width=1.2), connect='finite'),
+            'moved': self.plots['moved'].plot(pen=pg.mkPen((224, 82, 127), width=1.4), connect='finite'),
+            'activity': self.plots['activity'].plot(pen=pg.mkPen((15, 26, 46), width=1.2), connect='finite'),
             'ident': pi.plot(pen=pg.mkPen((120, 60, 170), width=1.2), connect='finite'),
             'val_ok': pi.plot(pen=None, symbol='o', symbolSize=6, symbolPen=None,
                               symbolBrush=pg.mkBrush(30, 150, 60)),
@@ -516,6 +646,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.chk_mask = QtWidgets.QCheckBox('Show body outline')
         self.chk_mask.setChecked(True)
         self.chk_mask.toggled.connect(lambda: self.set_frame(self.cur, force=True))
+        self.chk_trace = QtWidgets.QCheckBox('Show what the network sees')
+        self.chk_trace.setToolTip('Yellow dots: the network\'s trace of the body in this frame. Rings: the tips it '
+                                  'found (red = head, green = tail, grey = undecided).\n'
+                                  'Where the blue line is wrong but the yellow trace is right, the tracker is at '
+                                  'fault. Where the yellow trace is wrong too, the network needs more labelled '
+                                  'frames like this one.\nNeeds a loaded network; shown while the video is paused.')
+        self.chk_trace.toggled.connect(lambda: self.set_frame(self.cur, force=True))
         self.chk_circle = QtWidgets.QCheckBox('Show detected dish rim')
         self.chk_circle.toggled.connect(self._update_circle)
         self.spin_dish = QtWidgets.QDoubleSpinBox(decimals=1, minimum=0, maximum=500, value=0,
@@ -529,6 +666,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_rim = QtWidgets.QLabel('–')
         gl.addRow('Threshold', self.spin_thr)
         gl.addRow(self.chk_mask)
+        gl.addRow(self.chk_trace)
         gl.addRow(self.chk_circle)
         gl.addRow('Rim diameter (detected)', self.lbl_rim)
         gl.addRow('Rim diameter (real)', self.spin_dish)
@@ -574,11 +712,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self.b_net = QtWidgets.QPushButton('Load network (wormnet.pt)…')
         self.b_net.setToolTip('Optional. A trained WormNet lets the tracker follow the head or '
                               'tail when it lies on or along the body.\nA wormnet.pt next to the '
-                              'video or in the folder Wriggle in your home folder is loaded automatically.\n'
+                              'video or in the folder Wriggle in your home folder is loaded automatically;\n'
+                              'if there is none, the network that comes with Wriggle is used.\n'
                               'Applies to frames tracked from now on.')
         self.b_net.clicked.connect(self.load_network)
         self.lbl_net = QtWidgets.QLabel('Network: none (outline only)')
         self.lbl_net.setWordWrap(True)
+        self.b_colab = QtWidgets.QPushButton('Export for Google Colab…')
+        self.b_colab.setToolTip('Tracking with a network is slow without a graphics card. This collects what '
+                                'Google Colab needs into a folder "Wriggle_Colab":\nthe project, the video, the '
+                                'network, the notebook and, if the video is tracked and you labelled frames, the training pack.\n'
+                                'Set the head on one frame first; the video does not have to be tracked.')
+        self.b_colab.clicked.connect(self.export_colab)
         gl.addWidget(self.b_head, 0, 0, 1, 2)
         gl.addWidget(self.spin_stop, 1, 0, 1, 2)
         gl.addWidget(self.b_track, 2, 0)
@@ -587,6 +732,14 @@ class MainWindow(QtWidgets.QMainWindow):
         gl.addWidget(self.lbl_status, 4, 0, 1, 2)
         gl.addWidget(self.b_net, 5, 0, 1, 2)
         gl.addWidget(self.lbl_net, 6, 0, 1, 2)
+        self.chk_nonet = QtWidgets.QCheckBox('Rough first track (fast, without the network)')
+        self.chk_nonet.setToolTip('For a new video that will be tracked properly on Google Colab: Colab only needs '
+                                  'a rough track to start from. The network and the slow search for a lost end are left out, '
+                                  'which makes tracking several times faster.\n'
+                                  'The network stays loaded and is used again as soon as you untick this.')
+        self.chk_nonet.toggled.connect(self._toggle_net)
+        gl.addWidget(self.chk_nonet, 7, 0, 1, 2)
+        gl.addWidget(self.b_colab, 8, 0, 1, 2)
         pl.addWidget(g)
 
         g = QtWidgets.QGroupBox('4. Corrections')
@@ -608,7 +761,13 @@ class MainWindow(QtWidgets.QMainWindow):
                                 'Afterwards the validation score no longer counts as an independent '
                                 'test: run a fresh validation round for that.')
         self.b_fixid.clicked.connect(self.fix_identity)
-        for b in (self.b_swap, self.b_fixid, self.b_retrack, self.b_clear):
+        self.b_smooth = QtWidgets.QPushButton('≈ Steady the line over time')
+        self.b_smooth.setToolTip('Removes the trembling of the line from frame to frame and jumps that last only a '
+                                 'frame or two (each point takes the median of its positions over 7 frames).\n'
+                                 'New tracks are steadied automatically; this button is for projects tracked '
+                                 'with an earlier version. Slower, real movement is kept.')
+        self.b_smooth.clicked.connect(self.smooth_track)
+        for b in (self.b_swap, self.b_fixid, self.b_smooth, self.b_retrack, self.b_clear):
             gl.addWidget(b)
         pl.addWidget(g)
 
@@ -632,6 +791,18 @@ class MainWindow(QtWidgets.QMainWindow):
                                  '"Hidden" strip).')
         self.cmb_excl.currentIndexChanged.connect(lambda: (self._update_plots(),
                                                            self._update_table()))
+        self.b_ex = QtWidgets.QPushButton('Leave out from this frame…')
+        self.b_ex.setToolTip('Leave a stretch of the video out of the analysis by hand, for example a knot or a '
+                             'moment when the dish was touched.\nGo to its first frame and press this (or X), then go '
+                             'to its last frame and press it again. Esc cancels.\nThe stretch is shown in grey on '
+                             'the plots and is left out of the table, the Results and Compare tabs and the CSV, '
+                             'like frames with a tip not seen. The track itself is not changed.')
+        self.b_ex.clicked.connect(self.mark_exclusion)
+        self.b_exdel = QtWidgets.QPushButton('Put back the stretch here')
+        self.b_exdel.setToolTip('Removes the hand-made exclusion that contains the current frame.')
+        self.b_exdel.clicked.connect(self.remove_exclusion)
+        self.lbl_ex = QtWidgets.QLabel('Left out by hand: nothing')
+        self.lbl_ex.setWordWrap(True)
         self.chk_rel = QtWidgets.QCheckBox('Speed relative to body (removes whole-body motion)')
         self.chk_rel.toggled.connect(self._update_plots)
         self.table = QtWidgets.QTableWidget(0, 3)
@@ -650,11 +821,16 @@ class MainWindow(QtWidgets.QMainWindow):
         gl.addWidget(self.spin_a0, 0, 1)
         gl.addWidget(self.spin_a1, 0, 2)
         gl.addWidget(self.cmb_excl, 1, 0, 1, 3)
-        gl.addWidget(self.chk_rel, 2, 0, 1, 3)
-        gl.addWidget(self.table, 3, 0, 1, 3)
-        gl.addWidget(b_csv, 4, 0, 1, 3)
-        gl.addWidget(b_sum, 5, 0, 1, 3)
-        gl.addWidget(b_vid, 6, 0, 1, 3)
+        exrow = QtWidgets.QHBoxLayout()
+        exrow.addWidget(self.b_ex)
+        exrow.addWidget(self.b_exdel)
+        gl.addLayout(exrow, 2, 0, 1, 3)
+        gl.addWidget(self.lbl_ex, 3, 0, 1, 3)
+        gl.addWidget(self.chk_rel, 4, 0, 1, 3)
+        gl.addWidget(self.table, 5, 0, 1, 3)
+        gl.addWidget(b_csv, 6, 0, 1, 3)
+        gl.addWidget(b_sum, 7, 0, 1, 3)
+        gl.addWidget(b_vid, 8, 0, 1, 3)
         pl.addWidget(g)
         g_an = g
 
@@ -664,7 +840,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.spin_nval.setSuffix(' random frames')
         self.b_val = QtWidgets.QPushButton('Start validation')
         self.b_val.setToolTip('Shows random frames from the analysis range WITHOUT the fitted '
-                              'line. Click the head, then the tail.\nThe app then reports how far '
+                              'line. Click the head, then the tail. If you cannot tell which end is which, scrub a few frames '
+                              'away and click there: the clicks count for the frame shown.\nThe app then reports how far '
                               'the track is from your clicks and how often head/tail are right.')
         self.b_val.clicked.connect(self.toggle_validation)
         self.b_val_skip = QtWidgets.QPushButton('This end is not visible')
@@ -678,10 +855,21 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_val.setWordWrap(True)
         gl.addWidget(self.spin_nval, 0, 0)
         gl.addWidget(self.b_val, 0, 1)
-        gl.addWidget(self.b_val_skip, 1, 0, 1, 2)
+        self.b_val_undo = QtWidgets.QPushButton('Undo last click')
+        self.b_val_undo.setToolTip('Takes back the last click of this validation round (also Backspace): '
+                                   'first the tail, then the head, then the frame before.')
+        self.b_val_undo.clicked.connect(self.val_undo)
+        self.b_val_undo.setEnabled(False)
+        self.b_val_del = QtWidgets.QPushButton('Delete the clicks on this frame')
+        self.b_val_del.setToolTip('Removes your head and tail click from the frame shown, e.g. a misplaced one. '
+                                  '"Go to next disagreement" takes you to the frames worth a second look.')
+        self.b_val_del.clicked.connect(self.val_delete_here)
+        gl.addWidget(self.b_val_skip, 1, 0)
+        gl.addWidget(self.b_val_undo, 1, 1)
         gl.addWidget(self.lbl_val, 2, 0, 1, 2)
         gl.addWidget(self.b_val_next, 3, 0)
         gl.addWidget(self.b_val_clear, 3, 1)
+        gl.addWidget(self.b_val_del, 4, 0, 1, 2)
         pl.addWidget(g)
         g_val = g
 
@@ -690,7 +878,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.spin_nlab = QtWidgets.QSpinBox(minimum=5, maximum=500, value=40)
         self.spin_nlab.setSuffix(' frames')
         self.b_lab = QtWidgets.QPushButton('Start labelling')
-        self.b_lab.setToolTip('Shows difficult frames (a tip not seen) enlarged, without the fitted '
+        self.b_lab.setToolTip('Shows difficult frames (a tip not seen), the whole dish, without the fitted '
                               'line.\nDraw the body from the HEAD to the TAIL: press on the head, drag '
                               'along the body, release on the tail.\nYou can also click single points, '
                               'and mix strokes and clicks.\n'
@@ -711,7 +899,19 @@ class MainWindow(QtWidgets.QMainWindow):
         self.b_lab_skip = QtWidgets.QPushButton("Can't tell, skip (S)")
         self.b_lab_skip.clicked.connect(self._lab_skip)
         self.b_lab_del = QtWidgets.QPushButton('Delete label on this frame')
+        self.b_lab_del.setToolTip('Removes the body drawn on the frame shown (yellow line), e.g. one drawn wrong.')
         self.b_lab_del.clicked.connect(self._lab_delete)
+        self.b_lab_prev = QtWidgets.QPushButton('◀ Previous label')
+        self.b_lab_prev.setToolTip('Goes to the previous frame with a drawn body, to check it.')
+        self.b_lab_prev.clicked.connect(lambda: self._lab_goto(-1))
+        self.b_lab_next = QtWidgets.QPushButton('Next label ▶')
+        self.b_lab_next.setToolTip('Goes to the next frame with a drawn body, to check it. The drawn body is the '
+                                   'yellow line, its head the larger dot.')
+        self.b_lab_next.clicked.connect(lambda: self._lab_goto(+1))
+        self.b_lab_clear = QtWidgets.QPushButton('Delete all labels…')
+        self.b_lab_clear.setToolTip('Removes every body drawn by hand in this video (asks first).\n'
+                                    'Export for Google Colab again afterwards, so the old training pack is replaced.')
+        self.b_lab_clear.clicked.connect(self._lab_clear)
         self.lbl_lab = QtWidgets.QLabel('No labelled frames yet.')
         self.lbl_lab.setWordWrap(True)
         gl.addWidget(self.spin_nlab, 0, 0)
@@ -721,13 +921,27 @@ class MainWindow(QtWidgets.QMainWindow):
         gl.addWidget(self.b_lab_skip, 2, 1)
         gl.addWidget(self.chk_snap, 3, 0, 1, 2)
         gl.addWidget(self.lbl_lab, 4, 0, 1, 2)
-        gl.addWidget(self.b_lab_del, 6, 0, 1, 2)
+        gl.addWidget(self.b_lab_prev, 5, 0)
+        gl.addWidget(self.b_lab_next, 5, 1)
+        gl.addWidget(self.b_lab_del, 6, 0)
+        gl.addWidget(self.b_lab_clear, 6, 1)
         self.b_lab_imp = QtWidgets.QPushButton('Import labels from another project…')
         self.b_lab_imp.setToolTip('Adds the hand-drawn bodies (and validation clicks) stored in another '
                                   'project of the same video, e.g. a copy you labelled while this one '
                                   'was being tracked.')
         self.b_lab_imp.clicked.connect(self.import_labels)
         gl.addWidget(self.b_lab_imp, 7, 0, 1, 2)
+        self.b_train = QtWidgets.QPushButton('Train the network on this computer…')
+        self.b_train.setToolTip(
+            'Trains the network further on your drawn bodies, here instead of on Google Colab.\n'
+            'Sensible with an NVIDIA graphics card (and a PyTorch that uses it: install from source) '
+            'or on a Mac with Apple silicon;\nwithout either it takes many hours.\n'
+            'Uses the drawn bodies of this video and of every video trained here before '
+            f'(packs are kept in {TRAIN_DIR}).\nThe result is saved as {TRAINED_NET} '
+            'and loaded; only a network that beats the starting one on the frames kept aside replaces it.')
+        self.b_train.clicked.connect(self.train_local)
+        gl.addWidget(self.b_train, 8, 0, 1, 2)
+        self.train_proc = None
         for b in (self.b_lab_undo, self.b_lab_done, self.b_lab_skip):
             b.setEnabled(False)
         pl.addWidget(g)
@@ -753,6 +967,8 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self.project_fn = os.path.splitext(fn)[0] + '_wormtrack.npz'
         self.lab_frames, self.lab_pts = [], []
+        self.excl_ranges, self.excl_start = [], None
+        self._update_excl_ui()
         self.val_frames = np.zeros(0, int)
         self.val_head = np.zeros((0, 2))
         self.val_tail = np.zeros((0, 2))
@@ -801,19 +1017,50 @@ class MainWindow(QtWidgets.QMainWindow):
                                     'When running from source, PyTorch must be installed (pip install torch).')
             self.lbl_net.setText('Network: none (outline only)')
             return
-        names = ', '.join(os.path.basename(f) for f in self.tr.nh.path)
-        self.lbl_net.setText(f'Network: {names} on {self.tr.nh.dev}. '
-                             'Used for frames tracked from now on.')
+        self._nh_keep = None
+        self._net_label()
+        if self.chk_nonet.isChecked():
+            self._toggle_net(True)
+
+    def _net_label(self):
+        nh = self.tr.nh if self.tr is not None else None
+        kept = getattr(self, '_nh_keep', None)
+        if nh is not None:
+            names = ', '.join(os.path.basename(f) for f in ([nh.path] if isinstance(nh.path, str) else nh.path))
+            self.lbl_net.setText(f'Network: {names} on {nh.dev}. Used for frames tracked from now on.')
+        elif kept is not None:
+            names = ', '.join(os.path.basename(f) for f in ([kept.path] if isinstance(kept.path, str) else kept.path))
+            self.lbl_net.setText(f'Network: {names} is loaded but switched off (outline only).')
+        else:
+            self.lbl_net.setText('Network: none (outline only)')
+
+    def _toggle_net(self, off):
+        if self.tr is None:
+            return
+        if self.worker is not None and self.worker.isRunning():
+            self.statusBar().showMessage('Takes effect when you start tracking the next time: stop tracking first.', 6000)
+            self.chk_nonet.blockSignals(True); self.chk_nonet.setChecked(not off); self.chk_nonet.blockSignals(False)
+            return
+        self.tr.rough = bool(off)
+        if off and self.tr.nh is not None:
+            self._nh_keep, self.tr.nh = self.tr.nh, None
+        elif not off and getattr(self, '_nh_keep', None) is not None:
+            self.tr.nh, self._nh_keep = self._nh_keep, None
+        self._net_label()
+        self.set_frame(self.cur, force=True)
 
     def _auto_network(self):
         """Loads every wormnet*.pt next to the video; if there is none there, from the folder
-        Wriggle in the home folder, then from the app folder."""
+        Wriggle in the home folder, then from the app folder, then the network that comes with
+        the app (resources)."""
         import glob
+        self._nh_keep = None
         here = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else \
             os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         for d in (os.path.dirname(os.path.abspath(self.tr.path)),
-                  os.path.join(os.path.expanduser('~'), 'Wriggle'), here):
-            fns = sorted(glob.glob(os.path.join(d, 'wormnet*.pt')))
+                  os.path.join(os.path.expanduser('~'), 'Wriggle'), here, theme.RES):
+            fns = sorted(f for f in glob.glob(os.path.join(d, 'wormnet*.pt'))
+                         if not f.endswith(('_last.pt', '_previous.pt')))      # training leftovers
             if fns:
                 self.load_network(path=fns if len(fns) > 1 else fns[0], quiet=True)
                 return
@@ -877,6 +1124,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if 'px_per_mm' in extra:
             self.spin_pxmm.setValue(float(extra['px_per_mm']))
         self.lab_frames, self.lab_pts = [], []
+        self.excl_ranges, self.excl_start = [], None
         if 'lab_frames' in extra:
             for f, p in zip(np.asarray(extra['lab_frames'], int), np.asarray(extra['lab_pts'], float)):
                 self.lab_frames.append(int(f))
@@ -892,6 +1140,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.val_tail = np.zeros((0, 2))
         if 'exclusion' in extra:
             self.cmb_excl.setCurrentIndex(int(extra['exclusion']))
+        if 'excl_ranges' in extra:
+            self.excl_ranges = [[int(a), int(b)] for a, b in np.asarray(extra['excl_ranges'], int).reshape(-1, 2)]
+        self._update_excl_ui()
         if 'dish_mm' in extra:
             self.spin_dish.blockSignals(True)
             self.spin_dish.setValue(float(extra['dish_mm']))
@@ -910,6 +1161,7 @@ class MainWindow(QtWidgets.QMainWindow):
         elif len(tracked):
             self.region.setRegion((tracked[0] / self.tr.fps, tracked[-1] / self.tr.fps))
         self._recompute()
+        self._ensure_activity()
 
     def _after_open(self):
         tr = self.tr
@@ -991,13 +1243,41 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         m = None
         if self.chk_mask.isChecked() and self.tr.bg is not None and not playing:
-            m = self.tr.mask(s[..., 1])
+            m = self.tr.mask(s[..., 1], self._near(i))
         X = self.tr.CL[i]
         if self.validating:
             m, X = None, np.full_like(X, np.nan)
         self._draw(s, m, X / SCALE if np.isfinite(X).all() else None, i)
+        self._draw_trace(i, playing)
         self._draw_val_clicks(i)
         self._draw_label(i)
+
+    def _draw_trace(self, i, playing=False):
+        """The network's own picture of this frame (see the tooltip of the checkbox)."""
+        show = (self.chk_trace.isChecked() and not playing and self.tr is not None
+                and getattr(self.tr, 'nh', None) is not None and self.tr.bg is not None)
+        if show:
+            try:
+                _, g = self.tr.read(i)
+                m = self.tr.mask(g, self._near(i))
+                net = self.tr._net(m) if m.any() else None
+            except Exception:
+                net = None
+            show = net is not None
+        if not show:
+            self.trace_item.setData([], [])
+            self.ntip_item.setData([], [])
+            if self.chk_trace.isChecked() and not playing and self.tr is not None \
+                    and getattr(self.tr, 'nh', None) is None:
+                self.statusBar().showMessage('No network loaded: nothing to show.', 4000)
+            return
+        P = net['pts']
+        self.trace_item.setData(P[:, 0], P[:, 1])
+        t = net['tips']
+        from .wormmodel import tip_kinds
+        col = {1: HEAD_C, -1: TAIL_C, 0: (150, 150, 150)}
+        self.ntip_item.setData([dict(pos=(x, y), pen=pg.mkPen(*col[int(k)][:3], width=2))
+                                for (x, y), k in zip(t[:, :2], tip_kinds(t))])
 
     def _draw(self, small, mask, X, i):
         if self.chk_enh.isChecked():
@@ -1178,7 +1458,17 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.lbl_status.setText('The click is nearer the current TAIL. If the labels '
                                         'are swapped, use "Swap head/tail from this frame on".')
                 return
-        self.lbl_status.setText(f'Head set at frame {self.cur}.')
+        try:                              # fit the body here straight away, so the line can be
+            self.tr.init_at(self.cur, np.array(self.head_click) * SCALE)      # checked before tracking
+        except Exception as e:
+            self.lbl_status.setText(f'Head set at frame {self.cur}, but the body could not be fitted here '
+                                    f'({e}). Try a frame where the worm lies free.')
+            return
+        self._recompute()
+        self.set_frame(self.cur, force=True)
+        self.save_project(quiet=True)
+        self.lbl_status.setText(f'Head set at frame {self.cur}: check that the line follows the body, '
+                                'then press Track, or export for Colab.')
 
     # ---- validation --------------------------------------------------------------------
     def _val_progress(self):
@@ -1193,6 +1483,9 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         ok = np.flatnonzero(self._sel() & self.M['valid'])
         ok = np.setdiff1d(ok, self.val_frames)
+        if self.lab_frames:               # not on or next to a body drawn by hand: the line is
+            near = (np.array(self.lab_frames, int)[:, None] + np.arange(-3, 4)[None]).ravel()
+            ok = np.setdiff1d(ok, near)   # laid along the drawing there, so it would always agree
         n = min(self.spin_nval.value(), len(ok))
         if n == 0:
             QtWidgets.QMessageBox.information(self, APP_NAME, 'No tracked frames in the '
@@ -1211,30 +1504,44 @@ class MainWindow(QtWidgets.QMainWindow):
         self.chk_enh.blockSignals(True); self.chk_enh.setChecked(True); self.chk_enh.blockSignals(False)
         self.btn_play.setChecked(False)
         self.b_val.setText('Stop validation')
+        self._val_hist = []
         self.b_val_skip.setEnabled(True)
-        self.lbl_val.setText('Fitted line is hidden and the view is enlarged. Click the HEAD, then '
+        self.b_val_undo.setEnabled(True)
+        self.lbl_val.setText('Fitted line is hidden and the whole dish is shown. Click the HEAD, then '
                              'the TAIL, in each frame. Use the button if an end is not visible. '
-                             'The wheel zooms; "High contrast" can be switched off below the video.')
+                             'The wheel zooms in; "High contrast" can be switched off below the video.')
         self.set_frame(self.val_queue[0], force=True)
 
     def _val_click(self, xy):
+        """A validation click. It counts for the frame on screen: to see which end is which you may
+        scrub a little away from the frame offered and click there instead. Head and tail must be
+        clicked on the same frame."""
         if not self.validating or not self.val_queue:
             return
+        f = int(self.cur)
         h, t = self._val_cur
+        if self._val_end == 'tail' and getattr(self, '_val_head_frame', f) != f:
+            # the head was clicked on another frame: start this frame afresh with its head
+            h[:] = (np.nan, np.nan)
+            self._val_end = 'head'
+            self.statusBar().showMessage(f'Head and tail must be on the same frame: frame {f}, click the head.', 6000)
         if self._val_end == 'head':
             if xy is not None:
                 h[:] = xy
+            self._val_head_frame = f
             self._val_end = 'tail'
             self.info_text.setText(f'frame {self.cur}   validation {self._val_progress()}')
             self._draw_val_clicks(self.cur)
             return
         if xy is not None:
             t[:] = xy
-        f = self.val_queue.pop(0)
+        offered = self.val_queue.pop(0)
+        self._val_hist.append((f, offered, bool(np.isfinite(h[0]) or np.isfinite(t[0]))))
         if np.isfinite(h[0]) or np.isfinite(t[0]):
-            self.val_frames = np.r_[self.val_frames, f]
-            self.val_head = np.vstack([self.val_head, h])
-            self.val_tail = np.vstack([self.val_tail, t])
+            keep = self.val_frames != f                 # a frame checked twice: the newest clicks count
+            self.val_frames = np.r_[self.val_frames[keep], f]
+            self.val_head = np.vstack([self.val_head[keep], h])
+            self.val_tail = np.vstack([self.val_tail[keep], t])
         self._val_end = 'head'
         self._val_cur = [np.nan, np.nan], [np.nan, np.nan]
         if self.val_queue:
@@ -1242,11 +1549,46 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             self._val_finish()
 
+    def val_undo(self):
+        """Take back the last validation click: the tail, then the head, then the frame before."""
+        if not self.validating:
+            return
+        h, t = self._val_cur
+        if self._val_end == 'tail':
+            h[:] = (np.nan, np.nan)
+            self._val_end = 'head'
+        elif self._val_hist:
+            f, offered, stored = self._val_hist.pop()
+            if stored and len(self.val_frames) and self.val_frames[-1] == f:
+                self.val_frames = self.val_frames[:-1]
+                self.val_head, self.val_tail = self.val_head[:-1], self.val_tail[:-1]
+            self.val_queue.insert(0, offered)
+            self._val_cur = [np.nan, np.nan], [np.nan, np.nan]
+            self.set_frame(f, force=True)
+        self.info_text.setText(f'frame {self.cur}   validation {self._val_progress()}')
+        self._draw_val_clicks(self.cur)
+
+    def val_delete_here(self):
+        if self.validating or self.tr is None:
+            return
+        keep = self.val_frames != self.cur
+        if keep.all():
+            self.statusBar().showMessage('No validation click on this frame.', 4000)
+            return
+        self.val_frames = self.val_frames[keep]
+        self.val_head, self.val_tail = self.val_head[keep], self.val_tail[keep]
+        self._update_validation()
+        self._update_table()
+        self.set_frame(self.cur, force=True)
+        self.save_project(quiet=True) if self.project_fn else None
+
     def _val_finish(self):
         self.validating = False
         self.val_queue = []
+        self._val_hist = []
         self.b_val.setText('Start validation')
         self.b_val_skip.setEnabled(False)
+        self.b_val_undo.setEnabled(False)
         self._update_validation()
         self._update_table()
         self.chk_enh.blockSignals(True); self.chk_enh.setChecked(self._enh_before); self.chk_enh.blockSignals(False)
@@ -1320,6 +1662,16 @@ class MainWindow(QtWidgets.QMainWindow):
             return X.astype(float).mean(0)
         return np.array([self.tr.W / 2, self.tr.H / 2])
 
+    def _near(self, i):
+        """Where the worm is in frame i, for picking the right dark object: the fitted line,
+        or the head click while nothing is fitted yet."""
+        X = self.tr.CL[i]
+        if np.isfinite(X).all():
+            return X.astype(float) / SCALE
+        if getattr(self, 'head_click', None) is not None:
+            return np.array(self.head_click, float)[None]
+        return None
+
     def _draw_label_view(self, i):
         """Enlarged, half-resolution view around the worm, without any fitted line."""
         self.viewcap.set(cv2.CAP_PROP_POS_FRAMES, int(i))
@@ -1331,24 +1683,26 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.tr.bg is not None:
             from scipy.ndimage import distance_transform_edt
             gq = cv2.resize(f, self.tr.size, interpolation=cv2.INTER_AREA)[..., 1]
-            self._lab_dt = distance_transform_edt(self.tr.mask(gq))
-        c = self._lab_centre(i)
-        half = 620
-        x0 = int(np.clip(c[0] - half, 0, max(self.tr.W - 2 * half, 0)))
-        y0 = int(np.clip(c[1] - half, 0, max(self.tr.H - 2 * half, 0)))
-        crop = f[y0:y0 + 2 * half, x0:x0 + 2 * half]
-        crop = cv2.resize(crop, (crop.shape[1] // 2, crop.shape[0] // 2), interpolation=cv2.INTER_AREA)
+            self._lab_dt = distance_transform_edt(self.tr.mask(gq, self._near(i)))
+        # The whole picture is shown, at full resolution, never a window around the worm: the
+        # window was laid around the outline found near the fitted line, and when that outline
+        # was only a piece of the worm (thin body on the wall ring), the rest was cut off and
+        # could not be drawn or clicked. The wheel zooms in for precision.
+        x0 = y0 = 0
+        crop = f
+        cw, ch = crop.shape[1], crop.shape[0]
         if self.chk_enh.isChecked():
             rgb = cv2.cvtColor(self._clahe.apply(crop[..., 1]), cv2.COLOR_GRAY2RGB)
         else:
             rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
         self.img.setImage(rgb, autoLevels=False, levels=(0, 255))
-        rect = QtCore.QRectF(x0 / SCALE, y0 / SCALE, crop.shape[1] * 2 / SCALE, crop.shape[0] * 2 / SCALE)
+        rect = QtCore.QRectF(x0 / SCALE, y0 / SCALE, cw / SCALE, ch / SCALE)
         self.img.setRect(rect)
-        self.vb.setRange(rect, padding=0.02)
         for it in (self.cont_item, self.cl_item, self.head_item, self.tail_item,
-                   self.vhead_item, self.vtail_item):
-            it.setData([], [])
+                   self.vhead_item, self.vtail_item, self.click_item):
+            it.setData([], [])               # (the "Set head" cross too: it belongs to another
+        self.vb.disableAutoRange()           #  frame, and made the view zoom out to include it)
+        self.vb.setRange(rect, padding=0.02)
         self._zoom_rect = rect
         if self.validating:
             self.info_text.setText(f'frame {i}   validation {self._val_progress()}')
@@ -1506,6 +1860,42 @@ class MainWindow(QtWidgets.QMainWindow):
             self.lab_frames.pop(k); self.lab_pts.pop(k)
             self._lab_status()
             self.set_frame(self.cur, force=True)
+            if self.project_fn:
+                self.save_project(quiet=True)
+            self.statusBar().showMessage(f'Label on frame {self.cur} deleted.', 5000)
+
+    def _lab_goto(self, step):
+        """Next / previous frame with a drawn body, for checking the labels one by one."""
+        if self.tr is None or self.labelling or self.validating or not self.lab_frames:
+            return
+        fr = np.array(sorted(self.lab_frames), int)
+        if step > 0:
+            later = fr[fr > self.cur]
+            f = later[0] if len(later) else fr[0]
+        else:
+            earlier = fr[fr < self.cur]
+            f = earlier[-1] if len(earlier) else fr[-1]
+        self.set_frame(int(f))
+        k = int(np.flatnonzero(fr == f)[0]) + 1
+        self.statusBar().showMessage(f'Label {k} of {len(fr)} (frame {int(f)}): yellow line, head = larger dot. '
+                                     '"Delete label on this frame" removes it.', 8000)
+
+    def _lab_clear(self):
+        if self.tr is None or self.labelling or self.validating or not self.lab_frames:
+            return
+        n = len(self.lab_frames)
+        r = QtWidgets.QMessageBox.question(
+            self, APP_NAME, f'Delete all {n} bodies drawn by hand in this video?\n\n'
+            'This cannot be undone (keep a copy of the project if unsure). '
+            'Afterwards use "Export for Google Colab" again, so the old training pack in Drive is replaced.')
+        if r != QtWidgets.QMessageBox.Yes:
+            return
+        self.lab_frames, self.lab_pts = [], []
+        self._lab_status()
+        self.set_frame(self.cur, force=True)
+        if self.project_fn:
+            self.save_project(quiet=True)
+        self.statusBar().showMessage(f'{n} labels deleted.', 8000)
 
     def import_labels(self, _=None, fn=None):
         if self.tr is None or self.labelling or self.validating:
@@ -1580,6 +1970,20 @@ class MainWindow(QtWidgets.QMainWindow):
                 QtWidgets.QMessageBox.warning(self, APP_NAME, str(e))
                 return
         self.btn_play.setChecked(False)
+        tr.set_anchors(self.lab_frames, self.lab_pts)      # bodies drawn by hand lead the line
+        if len(self.lab_frames) >= 8 and getattr(self, '_prof_n', None) != len(self.lab_frames):
+            # an uneven body: its width along the length is measured on the drawn bodies (as the
+            # command-line tracker does), once per set of labels
+            self.statusBar().showMessage('Measuring the body width on your drawn bodies…')
+            QtWidgets.QApplication.processEvents()
+            try:
+                tr.learn_profile(dict(lab_frames=np.array(self.lab_frames, int), lab_pts=self.lab_pts))
+                self._prof_n = len(self.lab_frames)
+            except Exception:
+                traceback.print_exc()
+        if tr.anchors_skipped:
+            self.statusBar().showMessage('Drawn bodies not used (far shorter than the others, check them): frames '
+                                         + ', '.join(str(x) for x in tr.anchors_skipped), 15000)
         self.worker = TrackWorker(tr, f, stop)
         self.worker.progress.connect(self._track_progress)
         self.worker.done.connect(self._track_done)
@@ -1650,6 +2054,25 @@ class MainWindow(QtWidgets.QMainWindow):
             ok.append(d(X[0], p[0]) + d(X[-1], p[-1]) <= d(X[0], p[-1]) + d(X[-1], p[0]))
         return np.array(fr, int), np.array(ok, bool)
 
+    def smooth_track(self):
+        if self.tr is None or not np.isfinite(self.tr.CL[:, 0, 0]).any():
+            return
+        if self.worker is not None and self.worker.isRunning():
+            return
+        have = np.flatnonzero(np.isfinite(self.tr.CL[:, 0, 0]))
+        if self.tr.nh is not None:          # the first frame of a track was fitted without the network
+            QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+            try:
+                self.tr.refine_frame(int(have[0]))
+            finally:
+                QtWidgets.QApplication.restoreOverrideCursor()
+        self.tr.smooth()
+        self._recompute()
+        self.set_frame(self.cur, force=True)
+        if self.project_fn:
+            self.save_project(quiet=True)
+        self.statusBar().showMessage('The line was steadied over time; the measures are recalculated.', 6000)
+
     def fix_identity(self):
         if self.tr is None or self.validating or self.labelling:
             return
@@ -1704,7 +2127,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.tr is None:
             return
         width = 2 * (self.tr.R or 9.0) * SCALE
-        self.M = MX.compute(self.tr.CL, self.tr.fps, self._pxmm(), width_px=width, ES=self.tr.ES, NC=self.tr.NC)
+        self.M = MX.compute(self.tr.CL, self.tr.fps, self._pxmm(), width_px=width, ES=self.tr.ES, NC=self.tr.NC, AC=self.tr.AC, MC=self.tr.MC)
         self._update_plots()
         self._update_table()
 
@@ -1736,6 +2159,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.curves['straight'].setData(t[sl], MX._nanmovmean(st, ws)[sl])
         self.curves['compact'].setData(t[sl], MX._nanmovmean(M['compactness'], ws)[sl])
         self.curves['coil'].setData(t[sl], MX._nanmovmean(M['coiling'], ws)[sl])
+        self.curves['moved'].setData(t[sl], M['distance'][sl])
+        self.plot_titles['moved'].setText(f'Distance moved so far ({u}): path of the body centre, ignoring trembling')
+        self.curves['activity'].setData(t[sl], MX._nanmovmean(M['activity'], ws)[sl])
         self.curves['ident'].setData(t[sl], MX._nanmovmean(self.tr.PM.astype(float), w)[sl])
         for ln in self.event_lines:
             self.plots['ident'].removeItem(ln)
@@ -1751,7 +2177,7 @@ class MainWindow(QtWidgets.QMainWindow):
         edges = np.r_[tt, tt[-1] + st / self.tr.fps] if len(tt) else tt
         hv = M['head_hidden'][::st] & M['valid'][::st]
         tv = M['tail_hidden'][::st] & M['valid'][::st]
-        ex = MX.exclusion_mask(M, self._excl_mode())[::st] & M['valid'][::st]
+        ex = MX.exclusion_mask(M, self._excl_mode(), self.excl_ranges)[::st] & M['valid'][::st]
         self.curves['head_vis'].setData(edges, np.where(hv, 2.0, 1.0))
         self.curves['tail_vis'].setData(edges, np.where(tv, 1.0, 0.0))
         self.curves['excl'].setData(edges, np.where(ex, 2.0, 0.0))
@@ -1760,7 +2186,111 @@ class MainWindow(QtWidgets.QMainWindow):
         return ['none', 'head', 'tail', 'either'][self.cmb_excl.currentIndex()]
 
     def _excluded(self):
-        return MX.exclusion_mask(self.M, self._excl_mode())
+        return MX.exclusion_mask(self.M, self._excl_mode(), self.excl_ranges)
+
+    def _ensure_activity(self):
+        """Projects tracked with an older version have no activity yet: measure it from the
+        video in the background (a few minutes), then save it in the project."""
+        tr = self.tr
+        if tr is None or tr.bg is None:
+            return
+        tracked = np.isfinite(tr.CL[:, 0, 0])
+        if tracked.sum() < 2 * tr.fps or (np.isfinite(tr.AC[tracked]).mean() > 0.5
+                                          and np.isfinite(tr.MC[tracked, 0]).mean() > 0.5):
+            return
+        old = getattr(self, 'act_worker', None)
+        if old is not None and old.isRunning():
+            return
+        self.act_worker = ActivityWorker(tr.activity_job())
+        path = tr.path
+        self.act_worker.progress.connect(lambda i, n: self.statusBar().showMessage(
+            f'Measuring activity and distance moved from the outline… {100 * i // max(n, 1)} %'))
+
+        def finished(ac, err):
+            if self.tr is None or self.tr.path != path or ac is None:
+                return
+            self.tr.AC[:], self.tr.MC[:] = ac[0], ac[1]
+            self._recompute()
+            self.save_project(quiet=True)
+            self.statusBar().showMessage('Activity and distance moved measured and saved in the project', 6000)
+        self.act_worker.done.connect(finished)
+        self.act_worker.start()
+
+    def _manual(self):
+        return MX.exclusion_mask(self.M, 'none', self.excl_ranges)
+
+    # ---- stretches left out by hand ----------------------------------------------------
+    def mark_exclusion(self):
+        if self.tr is None:
+            return
+        if self.excl_start is None:
+            self.excl_start = int(self.cur)
+            self._update_excl_ui()
+            self.statusBar().showMessage(f'Leaving out from frame {self.cur}: go to the last frame of the '
+                                         'stretch and press the button (or X) again. Esc cancels.')
+            return
+        a, b = sorted((self.excl_start, int(self.cur)))
+        self.excl_start = None
+        merged = [a, b]                       # join with stretches it touches or overlaps
+        keep = []
+        for r in self.excl_ranges:
+            if r[1] < merged[0] - 1 or r[0] > merged[1] + 1:
+                keep.append(r)
+            else:
+                merged = [min(merged[0], r[0]), max(merged[1], r[1])]
+        self.excl_ranges = sorted(keep + [merged])
+        self._excl_changed(f'Left out frames {merged[0]}–{merged[1]} '
+                           f'({(merged[1] - merged[0] + 1) / self.tr.fps:.1f} s)')
+
+    def cancel_exclusion(self):
+        if self.excl_start is not None:
+            self.excl_start = None
+            self._update_excl_ui()
+            self.statusBar().showMessage('Cancelled', 3000)
+
+    def remove_exclusion(self):
+        if self.tr is None:
+            return
+        hit = [r for r in self.excl_ranges if r[0] <= self.cur <= r[1]]
+        if not hit:
+            self.statusBar().showMessage('The current frame is not in a stretch left out by hand '
+                                         '(those are the grey bands on the plots).', 6000)
+            return
+        self.excl_ranges = [r for r in self.excl_ranges if r not in hit]
+        self._excl_changed(f'Frames {hit[0][0]}–{hit[0][1]} are back in the analysis')
+
+    def _excl_changed(self, msg):
+        self._update_excl_ui()
+        if self.M is not None:
+            self._update_plots()
+            self._update_table()
+        self.save_project(quiet=True)
+        self.statusBar().showMessage(msg, 6000)
+
+    def _update_excl_ui(self):
+        fps = self.tr.fps if self.tr is not None else 1.0
+        if self.excl_start is None:
+            self.b_ex.setText('Leave out from this frame…')
+        else:
+            self.b_ex.setText(f'…to this frame (from {self.excl_start})')
+        n = len(self.excl_ranges)
+        tot = sum(b - a + 1 for a, b in self.excl_ranges) / fps
+        self.lbl_ex.setText('Left out by hand: nothing' if n == 0 else
+                            f'Left out by hand: {n} stretch{"es" if n > 1 else ""}, {tot:.1f} s in total (' +
+                            ', '.join(f'{a / fps:.0f}–{b / fps:.0f} s' for a, b in self.excl_ranges[:6]) +
+                            ('…' if n > 6 else '') + ')')
+        for item, plot in self.excl_bands:
+            plot.removeItem(item)
+        self.excl_bands = []
+        bands = [(a / fps, (b + 1) / fps, (90, 90, 90, 55)) for a, b in self.excl_ranges]
+        if self.excl_start is not None:
+            bands.append((self.excl_start / fps, (self.excl_start + 1) / fps, (224, 82, 127, 160)))
+        for a, b, col in bands:
+            for key, plot in self.plots.items():
+                it = pg.LinearRegionItem((a, b), movable=False, brush=pg.mkBrush(*col), pen=pg.mkPen(None))
+                it.setZValue(-5)
+                plot.addItem(it, ignoreBounds=True)
+                self.excl_bands.append((it, plot))
 
     def _sel(self):
         a0, a1 = self.region.getRegion()
@@ -1770,7 +2300,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _update_table(self):
         if self.M is None:
             return
-        rows = MX.summarize(self.M, self._sel(), self.tr.fps, self._excluded())
+        rows = MX.summarize(self.M, self._sel(), self.tr.fps, self._excluded(), self._manual())
         if self.val_res is not None:
             rows = rows + self.val_rows
         if self.tr.events:
@@ -1785,7 +2315,8 @@ class MainWindow(QtWidgets.QMainWindow):
         cal = (f'{self.spin_pxmm.value():.2f} px/mm' if self._pxmm() else 'not calibrated (pixels)')
         self.res_tab.refresh(self.M, self._sel(), self._excluded(), self.tr.fps, rows,
                              os.path.basename(self.tr.path),
-                             f'range {a0:.0f}–{a1:.0f} s · {self.cmb_excl.currentText().lower()} · {cal}')
+                             f'range {a0:.0f}–{a1:.0f} s · {self.cmb_excl.currentText().lower()} · {cal}',
+                             manual=self._manual())
 
     def _on_region(self):
         a0, a1 = self.region.getRegion()
@@ -1810,6 +2341,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 return
         self.tr.save(fn, dict(px_per_mm=self.spin_pxmm.value(), dish_mm=self.spin_dish.value(),
                               exclusion=self.cmb_excl.currentIndex(),
+                              excl_ranges=np.array(self.excl_ranges, int).reshape(-1, 2),
                               range=np.array(self.region.getRegion(), float),
                               val_frames=self.val_frames, val_head=self.val_head,
                               val_tail=self.val_tail,
@@ -1847,6 +2379,185 @@ class MainWindow(QtWidgets.QMainWindow):
                    fmt='%.4g')
         self.statusBar().showMessage(f'Exported {len(fr)} frames to {fn}', 6000)
 
+    # ---- training on this computer -----------------------------------------------------
+    def train_local(self, _=None, epochs=None, extra_args=(), ask=True):
+        if self.train_proc is not None:                       # running: the button stops it
+            r = QtWidgets.QMessageBox.question(self, APP_NAME, 'Stop the training? The best network so far is kept.') \
+                if ask else QtWidgets.QMessageBox.Yes
+            if r == QtWidgets.QMessageBox.Yes and self.train_proc is not None:
+                self.train_proc.kill()
+            return
+        if self.tr is None or self.labelling or self.validating:
+            return
+        dev = training_device()
+        if dev is None:
+            QtWidgets.QMessageBox.warning(self, APP_NAME, 'PyTorch is not installed, so the network cannot be trained here.')
+            return
+        import glob
+        have = np.isfinite(self.tr.CL[:, 0, 0])
+        tracked = bool(have.any()) and bool(have[int(np.argmax(have)):].all()) and have.sum() >= 200
+        mine = len(self.lab_frames) >= 8 and tracked and bool(self.project_fn)
+        own = (os.path.splitext(os.path.basename(self.project_fn))[0] + '_pack_s2.npz') if self.project_fn else ''
+        others = [f for f in glob.glob(os.path.join(TRAIN_DIR, '*_pack_s*.npz')) if os.path.basename(f) != own]
+        if not mine and not others:
+            QtWidgets.QMessageBox.information(
+                self, APP_NAME, 'Nothing to train on yet: the video has to be tracked to the end and at least 8 bodies '
+                'drawn by hand (group 7, "Start labelling").')
+            return
+        if ask:
+            what = {'cuda': 'the NVIDIA graphics card', 'mps': 'the Apple graphics processor',
+                    'cpu': 'the processor only'}[dev]
+            txt = (f'Training will use {what}.\n\n'
+                   + ('This computer has no graphics card that PyTorch can use (or the installed PyTorch is the '
+                      'processor-only one), so training will take very long, probably many hours. Google Colab is '
+                      'the better way here: "Export for Google Colab…".\n\n' if dev == 'cpu' else '')
+                   + f'This video: {len(self.lab_frames)} drawn bodies'
+                   + ('' if mine else ' (not used: needs at least 8, and a track to the end)')
+                   + f'; packs of other videos trained here before: {len(others)}.\n\nHow many epochs?')
+            epochs, ok = QtWidgets.QInputDialog.getInt(self, APP_NAME, txt, 15, 1, 200)
+            if not ok:
+                return
+        epochs = int(epochs or 15)
+        self._train_args = (epochs, tuple(extra_args), ask)
+        self.b_train.setEnabled(False)
+        if mine:
+            self.save_project(quiet=True)
+            self.pack_worker = PackWorker(self.project_fn, self.tr.path, TRAIN_DIR)
+            self.pack_worker.note.connect(lambda m: self.statusBar().showMessage(m))
+            self.pack_worker.done.connect(self._train_start)
+            self.statusBar().showMessage('Building the training pack from your labels (a few minutes)…')
+            self.pack_worker.start()
+        else:
+            self._train_start('', '')
+
+    def _train_start(self, _pack, err):
+        import glob, shutil
+        self.b_train.setEnabled(True)
+        self.statusBar().clearMessage()
+        if err:
+            QtWidgets.QMessageBox.warning(self, APP_NAME, err)
+            return
+        epochs, extra, ask = self._train_args
+        packs = sorted(glob.glob(os.path.join(TRAIN_DIR, '*_pack_s*.npz')))
+        nh = self.tr.nh or getattr(self, '_nh_keep', None)
+        start = None if nh is None else (nh.path if isinstance(nh.path, str) else list(nh.path)[0])
+        out = TRAINED_NET
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        if start and os.path.abspath(start) != os.path.abspath(out):
+            # the result file starts as a copy of the network in use, so that it can only get better
+            if os.path.exists(out):
+                shutil.copy2(out, out.replace('.pt', '_previous.pt'))
+            shutil.copy2(start, out)
+        frozen = getattr(sys, 'frozen', False)
+        self._train_log = os.path.join(TRAIN_DIR, 'training_log.txt')
+        open(self._train_log, 'w').close()
+        args = (['--train'] if frozen else ['-m', 'wormtrack', '--train']) + ['--trainlog', self._train_log] + packs + \
+            ['--epochs', str(epochs), '--workers', '0' if frozen else '2', '--out', out] + \
+            (['--resume', out] if os.path.exists(out) else []) + list(extra)
+        p = QtCore.QProcess(self)
+        env = QtCore.QProcessEnvironment.systemEnvironment()
+        if not frozen:
+            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            env.insert('PYTHONPATH', root + os.pathsep + env.value('PYTHONPATH', ''))
+        p.setProcessEnvironment(env)
+        p.setWorkingDirectory(TRAIN_DIR)
+        p.finished.connect(self._train_finished)
+        self.train_proc = p
+        self._train_seen = 0
+        self._train_best = ''
+        self._train_timer = QtCore.QTimer(self)
+        self._train_timer.timeout.connect(self._train_poll)
+        self._train_timer.start(2000)
+        self.b_train.setText('Stop training')
+        self.lbl_lab.setText(f'Training on {len(packs)} pack(s), {epochs} epochs: starting '
+                             '(the synthetic worms are drawn first)…')
+        p.start(sys.executable, args)
+
+    def _train_poll(self):
+        try:
+            with open(self._train_log, encoding='utf-8', errors='replace') as f:
+                lines = [ln.strip() for ln in f.read().splitlines() if ln.strip()]
+        except OSError:
+            return
+        if len(lines) <= self._train_seen:
+            return
+        self._train_seen = len(lines)
+        for ln in lines:
+            if 'best so far' in ln or ln.startswith('starting network'):
+                self._train_best = ln
+        self.lbl_lab.setText('Training: ' + lines[-1])
+
+    def _train_finished(self, code=0, _status=None):
+        self._train_timer.stop()
+        self._train_poll()
+        self.train_proc = None
+        self.b_train.setText('Train the network on this computer…')
+        self._lab_status()
+        try:
+            with open(self._train_log, encoding='utf-8', errors='replace') as f:
+                tail = '\n'.join(f.read().splitlines()[-6:])
+        except OSError:
+            tail = ''
+        self._train_code = code
+        if os.path.exists(TRAINED_NET) and self.tr is not None:
+            self.load_network(path=TRAINED_NET, quiet=True)
+        if not self._train_args[2]:
+            return
+        if code != 0:
+            QtWidgets.QMessageBox.warning(
+                self, APP_NAME, 'Training stopped before the end.'
+                + (f' The best network so far is in {TRAINED_NET}.' if os.path.exists(TRAINED_NET) else '')
+                + f'\n\nLast lines of {self._train_log}:\n{tail}')
+        else:
+            QtWidgets.QMessageBox.information(
+                self, APP_NAME, 'Training finished.\n\n' + (self._train_best or tail) +
+                f'\n\nThe network is saved as {TRAINED_NET} and is now loaded. It is used for frames tracked from '
+                'now on: re-track the video, then validate.\nNote: a network file lying next to a video takes '
+                'priority for that video.')
+
+    def export_colab(self):
+        if self.tr is None:
+            return
+        have = np.isfinite(self.tr.CL[:, 0, 0])
+        if not have.any():
+            QtWidgets.QMessageBox.information(
+                self, APP_NAME, 'Set the head first: go to a frame where both ends are visible, press '
+                '"Set head" and click the head. Colab starts tracking from that frame.')
+            return
+        folder = QtWidgets.QFileDialog.getExistingDirectory(
+            self, 'Where to put the folder "Wriggle_Colab" (your Google Drive folder, or any folder you then upload)')
+        if not folder:
+            return
+        self.save_project(quiet=True)
+        dest = folder if os.path.basename(folder.rstrip('/\\')) == 'Wriggle_Colab' else os.path.join(folder, 'Wriggle_Colab')
+        nh = self.tr.nh or getattr(self, '_nh_keep', None)
+        nets = [] if nh is None else ([nh.path] if isinstance(nh.path, str) else list(nh.path))
+        first = int(np.argmax(have))
+        tracked = bool(have[first:].all()) and have.sum() >= 200     # tracked on from where the head was set
+        pack = len(self.lab_frames) >= 8 and tracked
+        self.b_colab.setEnabled(False)
+        self.colab_worker = ColabExportWorker(dest, self.project_fn, self.tr.path, nets, pack)
+        self.colab_worker.note.connect(lambda m: self.statusBar().showMessage(m))
+
+        def finished(report, err):
+            self.b_colab.setEnabled(True)
+            self.statusBar().clearMessage()
+            if err:
+                QtWidgets.QMessageBox.warning(self, APP_NAME, err)
+                return
+            todo = ('The video is already tracked, so Colab re-tracks it on all cores (about half an hour).'
+                    if tracked else
+                    'The video is not tracked yet, so Colab tracks it frame by frame from the frame where '
+                    'you set the head (roughly 3 frames per second).')
+            QtWidgets.QMessageBox.information(
+                self, APP_NAME, f'Written to {dest}:\n\n{report}\n\n'
+                '1. Put the folder Wriggle_Colab into your Google Drive (skip this if it is already there).\n'
+                '2. Open Wriggle_Colab.ipynb from that folder in Google Colab, choose a GPU runtime and run the cells.\n'
+                '3. The results appear in the Drive folder Wriggle: the tracked project' +
+                (' and the trained network' if pack else '') + '.\n\n' + todo)
+        self.colab_worker.done.connect(finished)
+        self.colab_worker.start()
+
     def about_text(self):
         try:
             import torch
@@ -1876,8 +2587,9 @@ class MainWindow(QtWidgets.QMainWindow):
         a0, a1 = self.region.getRegion()
         rows = [('Video', os.path.basename(self.tr.path), ''),
                 ('Range start', f'{a0:.2f}', 's'), ('Range end', f'{a1:.2f}', 's'),
-                ('Exclusion', self.cmb_excl.currentText(), '')]
-        rows += MX.summarize(self.M, self._sel(), self.tr.fps, self._excluded())
+                ('Exclusion', self.cmb_excl.currentText(), ''),
+                ('Left out by hand', f'{sum(b - a + 1 for a, b in self.excl_ranges) / self.tr.fps:.2f}', 's')]
+        rows += MX.summarize(self.M, self._sel(), self.tr.fps, self._excluded(), self._manual())
         if self.val_res is not None:
             rows += self.val_rows
         with open(fn, 'w', encoding='utf-8') as fh:
@@ -1914,19 +2626,38 @@ class MainWindow(QtWidgets.QMainWindow):
             elif k == QtCore.Qt.Key_S:
                 self._lab_skip()
             return
+        if self.validating and k == QtCore.Qt.Key_Backspace:
+            self.val_undo()
+            return
         if k == QtCore.Qt.Key_Right:
             self.set_frame(self.cur + (10 if ev.modifiers() & QtCore.Qt.ShiftModifier else 1))
         elif k == QtCore.Qt.Key_Left:
             self.set_frame(self.cur - (10 if ev.modifiers() & QtCore.Qt.ShiftModifier else 1))
         elif k == QtCore.Qt.Key_Space:
             self.btn_play.toggle()
+        elif k == QtCore.Qt.Key_X:
+            self.mark_exclusion()
+        elif k == QtCore.Qt.Key_Escape and self.excl_start is not None:
+            self.cancel_exclusion()
         else:
             super().keyPressEvent(ev)
 
     def closeEvent(self, ev):
+        if getattr(self, 'train_proc', None) is not None:
+            r = QtWidgets.QMessageBox.question(self, APP_NAME, 'The network is being trained. Stop the training and '
+                                               'close? (The best network so far is kept.)')
+            if r != QtWidgets.QMessageBox.Yes:
+                ev.ignore()
+                return
+            self._train_args = self._train_args[:2] + (False,)
+            self.train_proc.kill()
+            self.train_proc.waitForFinished(3000)
         if self.worker is not None and self.worker.isRunning():
             self.worker.stop()
             self.worker.wait(3000)
+        if getattr(self, 'act_worker', None) is not None and self.act_worker.isRunning():
+            self.act_worker.stop()
+            self.act_worker.wait(3000)
         if getattr(self, 'esw', None) is not None and self.esw.isRunning():
             self.esw.stop()
             self.esw.wait(3000)
@@ -1939,6 +2670,21 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if '--version' in argv:
         print(f'{APP_NAME} {APP_VERSION}')
+        return 0
+    if '--train' in argv:                     # used by "Train the network on this computer"
+        rest = argv[argv.index('--train') + 1:]
+        if '--trainlog' in rest:
+            k = rest.index('--trainlog')
+            log = open(rest[k + 1], 'a', buffering=1, encoding='utf-8')
+            sys.stdout = sys.stderr = log
+            rest = rest[:k] + rest[k + 2:]
+        from wormnet.train import main as train_main
+        sys.argv = ['wormnet.train'] + rest
+        try:
+            train_main()
+        except BaseException:
+            traceback.print_exc()
+            return 1
         return 0
     if '--selftest' in argv:
         from .selftest import run_selftest

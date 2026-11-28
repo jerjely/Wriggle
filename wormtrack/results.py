@@ -8,6 +8,10 @@ from . import metrics as MX
 # key, label, unit kind ('len' = px or mm, 'speed' = px/s or mm/s)
 KEYS = [
     ('duration', 'Duration analysed', 's'),
+    ('activity', 'Activity, median', '% of body/s'),
+    ('active', 'Time active', '%'),
+    ('distance', 'Distance moved', 'len'),
+    ('distance_rate', 'Distance moved per minute', 'len/min'),
     ('head_seen', 'Head tip seen', '%'),
     ('tail_seen', 'Tail tip seen', '%'),
     ('length', 'Body length, median', 'len'),
@@ -28,7 +32,7 @@ LABEL = {k: l for k, l, _ in KEYS}
 
 
 def unit_of(kind, u):
-    return {'len': u, 'speed': f'{u}/s'}.get(kind, kind)
+    return {'len': u, 'speed': f'{u}/s', 'len/min': f'{u}/min'}.get(kind, kind)
 
 
 def _med(x, m):
@@ -37,9 +41,10 @@ def _med(x, m):
     return float(np.median(x)) if len(x) else np.nan
 
 
-def key_values(M, sel, fps, exclude=None):
+def key_values(M, sel, fps, exclude=None, manual=None):
     """The main measures of one recording (or one time bin) as numbers."""
     s0 = sel & M['valid']
+    sa = s0 & ~manual if manual is not None else s0          # activity needs no tips
     s = s0 & ~exclude if exclude is not None else s0
     hv, tv = s & ~M['head_hidden'], s & ~M['tail_hidden']
     both = hv & tv
@@ -56,6 +61,13 @@ def key_values(M, sel, fps, exclude=None):
     for nm in ('head', 'tail'):
         a = np.where(s, M[f'{nm}_angle'], np.nan)
         v[f'{nm}_sweeps'] = len(MX.sweeps(a, fps)) / (n / fps) * 60 if n > fps else np.nan
+    act = np.asarray(M['activity'], float)[sa]
+    act = act[np.isfinite(act)]
+    v['activity'] = float(np.median(act)) if len(act) else np.nan
+    v['active'] = float(100 * np.mean(act > MX.ACTIVE_ABOVE)) if len(act) else np.nan
+    dist, _ = MX.distance_in(M, sa)
+    v['distance'] = dist
+    v['distance_rate'] = dist / (sa.sum() / fps) * 60 if sa.sum() > fps else np.nan
     v['frames'] = n
     return v
 
@@ -67,12 +79,16 @@ def load_light(fn):
     R = float(D['R']) if np.isfinite(D['R']) else 9.0
     px = float(D['px_per_mm']) if 'px_per_mm' in D.files else 0.0
     M = MX.compute(CL, fps, px if px > 0 else None, width_px=2 * R * 4,
-                   ES=D['ES'] if 'ES' in D.files else None, NC=D['NC'] if 'NC' in D.files else None)
+                   ES=D['ES'] if 'ES' in D.files else None, NC=D['NC'] if 'NC' in D.files else None,
+                   AC=D['AC'] if 'AC' in D.files else None, MC=D['MC'] if 'MC' in D.files else None)
     t = np.arange(len(CL)) / fps
     a0, a1 = (float(D['range'][0]), float(D['range'][1])) if 'range' in D.files else (0.0, t[-1])
     mode = ['none', 'head', 'tail', 'either'][int(D['exclusion'])] if 'exclusion' in D.files else 'none'
     sel = (t >= a0) & (t <= a1)
-    vals = key_values(M, sel, fps, MX.exclusion_mask(M, mode))
+    manual = D['excl_ranges'] if 'excl_ranges' in D.files else None
+    vals = key_values(M, sel, fps, MX.exclusion_mask(M, mode, manual), MX.exclusion_mask(M, 'none', manual))
+    if manual is not None and len(manual):
+        mode = f'{mode} + {len(manual)} stretch{"es" if len(manual) > 1 else ""} left out by hand'
     name = os.path.basename(fn).replace('_wormtrack.npz', '').replace('.npz', '')
     return dict(path=fn, name=name, group='', unit=M['unit'], vals=vals, range=(a0, a1), exclusion=mode)
 
@@ -98,7 +114,7 @@ class ResultsTab(QtWidgets.QWidget):
             ('compactness', 'Compactness', '0-1', 'all'), ('coiling', 'Coiling', 'turns', 'all'),
             ('head_speed', 'Head speed', 'speed', 'head'), ('tail_speed', 'Tail speed', 'speed', 'tail'),
             ('head_angle', 'Head angle', 'deg', 'head'), ('tail_angle', 'Tail angle', 'deg', 'tail')]
-    BINS = ['length', 'straightness', 'compactness', 'coiling', 'head_speed', 'tail_speed', 'centroid_speed',
+    BINS = ['distance', 'activity', 'active', 'length', 'straightness', 'compactness', 'coiling', 'head_speed', 'tail_speed', 'centroid_speed',
             'head_angle', 'head_seen', 'tail_seen']
 
     def __init__(self, win):
@@ -141,9 +157,10 @@ class ResultsTab(QtWidgets.QWidget):
         self.bins = _table(['Time'])
         lay.addWidget(self.bins, 2)
 
-    def refresh(self, M=None, sel=None, exclude=None, fps=None, rows=None, name=None, note=''):
+    def refresh(self, M=None, sel=None, exclude=None, fps=None, rows=None, name=None, note='', manual=None):
         if M is not None:
-            self.state = dict(M=M, sel=sel, exclude=exclude, fps=fps, rows=rows, name=name, note=note)
+            self.state = dict(M=M, sel=sel, exclude=exclude, fps=fps, rows=rows, name=name, note=note,
+                              manual=manual)
         st = self.state
         if st is None:
             return
@@ -186,7 +203,7 @@ class ResultsTab(QtWidgets.QWidget):
             a0, a1 = t[fr[0]], t[fr[-1]]
             for b0 in np.arange(a0, a1, w):
                 m = sel & (t >= b0) & (t < b0 + w)
-                v = key_values(M, m, fps, exc)
+                v = key_values(M, m, fps, exc, st.get('manual'))
                 self.bin_rows.append([f'{b0:.0f}–{min(b0 + w, a1):.0f}', str(v['frames'])] + [_fmt(v[k]) for k in self.BINS])
         self.bins.setRowCount(len(self.bin_rows))
         for r, row in enumerate(self.bin_rows):

@@ -6,14 +6,70 @@ the head, index -1 the tail.
 import time
 import cv2
 import numpy as np
+from collections import deque
 from scipy import ndimage as ndi
 from scipy.ndimage import uniform_filter1d
 
-from collections import deque
-from .wormseg import (make_background, dish_roi, segment, skeleton_graph_info, SCALE,
+from .wormseg import (make_background, dish_roi, find_wall, _wall_radius, static_thin, segment, skeleton_graph_info, SCALE,
                       absorbance)
 from .pattern import Pattern
-from .wormmodel import WormModel, longest_trail, resample, reroute, tip_kinds
+from .wormmodel import WormModel, longest_trail, resample, reroute, tip_kinds, path_length
+
+
+def measure_activity(job, progress=None, stop_flag=lambda: False, step=2):
+    """Returns (activity, outline centre) for every tracked frame, straight from the body
+    outline. Activity: the share
+    of the outline that was not body one second earlier (0 = did not move, 1 = moved away
+    completely). Needs no fitted line. Every `step`-th frame is read; the rest is filled in.
+    Opens the video by itself, so it can run while the window shows other frames."""
+    cap = cv2.VideoCapture(job['path'])
+    nfr, fps = job['nfr'], job['fps']
+    lag = max(1, int(round(fps / step)))                   # in read frames
+    out = np.full(nfr, np.nan, np.float32)
+    mc = np.full((nfr, 2), np.nan, np.float32)
+    idx = np.flatnonzero(job['tracked'])
+    if len(idx) == 0:
+        return out, mc
+    a, b = int(idx[0]), int(idx[-1]) + 1
+    hist = deque(maxlen=lag + 1)
+    cap.set(cv2.CAP_PROP_POS_FRAMES, a)
+    for i in range(a, b):
+        if stop_flag():
+            break
+        if (i - a) % step:
+            cap.grab()
+            continue
+        ok, f = cap.read()
+        if not ok:
+            break
+        g = cv2.resize(f, job['size'], interpolation=cv2.INTER_AREA)[..., 1]
+        cl = job.get('CL')
+        m = segment(g, job['bg'], job['roi'], job['thr'], wall_zone=job['wall_zone'], static=job['static'],
+                    near=None if cl is None else cl[i].astype(float) / SCALE)[0]
+        hist.append(m)
+        if m.any():
+            ys, xs = np.nonzero(m)
+            mc[i] = (xs.mean() * SCALE, ys.mean() * SCALE)
+        if len(hist) == lag + 1 and m.any():
+            out[i] = (m & ~hist[0]).sum() / m.sum()
+        if progress and (i - a) % (50 * step) == 0:
+            progress(i - a, b - a)
+    cap.release()
+    ok = np.isfinite(out)
+    if ok.sum() >= 2:                                      # fill the frames in between
+        k = np.arange(a, b)
+        fill = np.interp(k, np.flatnonzero(ok), out[ok], left=np.nan, right=np.nan)
+        first = int(np.flatnonzero(ok)[0])
+        fill[:first - a] = np.nan
+        out[a:b] = fill
+    okc = np.isfinite(mc[:, 0])
+    if okc.sum() >= 2:
+        k = np.arange(a, b)
+        for j in (0, 1):
+            mc[a:b, j] = np.interp(k, np.flatnonzero(okc), mc[okc, j])
+    out[~job['tracked']] = np.nan
+    mc[~job['tracked']] = np.nan
+    return out, mc
 
 
 def end_state(mask, X, r, R):
@@ -57,13 +113,25 @@ class Tracker:
         self.fps = self.cap.get(cv2.CAP_PROP_FPS) or 30.0
         self.size = (self.W // SCALE, self.H // SCALE)
         self.bg = self.roi = self.circle = None
+        self.wall = None              # inner wall radius / rim radius (None: search area ends at 88 %)
+        self.wall_zone = None
+        self.static = None            # thin dark things that never move (wall line, scratches)
+        self.static0 = None           # ... as found without knowing where the worm is
+        self.wmax0 = None             # widest half-width of the body where the head was set
         self.R = self.L0 = None
+        self.rprof = None             # measured half-width along the body, head to tail (learn_profile)
+        self.anchors = {}             # frame -> body drawn by hand (working px), see set_anchors
+        self.anchors_skipped = []     # drawn bodies not used because they are far too short
+        self._turned = set()          # frames where a drawn body turned head and tail round
         self.model = None
         self.CL = np.full((self.nfr, npts, 2), np.nan, np.float32)
         self.Q = np.full((self.nfr, 2), np.nan, np.float32)
         self.PM = np.full(self.nfr, np.nan, np.float32)   # pattern margin (>0 = labels ok)
         self.ES = np.full((self.nfr, 4), np.nan, np.float32)  # head U, C, tail U, C
         self.NC = np.full((self.nfr, 2), np.nan, np.float32)  # network tip confidence at head, tail
+        self.MC = np.full((self.nfr, 2), np.nan, np.float32)  # centre of the body outline (full-res px)
+        self.AC = np.full(self.nfr, np.nan, np.float32)       # activity: share of the body outline that
+                                                              # was not body one second earlier
         self.nh = None                                    # optional WormNet helper
         self._bgnet = None
         self.pat = None
@@ -96,17 +164,144 @@ class Tracker:
                 samp.append(g)
             if progress:
                 progress(k + 1, len(idx))
-        self.bg = make_background(np.array(samp))
+        samp = np.array(samp)
+        self.bg = make_background(samp)
         self.roi, self.circle = dish_roi(self.bg)
+        # (wall_background() was tried here and made things worse: a worm on the dark wall
+        #  has too little contrast against a background that keeps the wall)
+        self.wall = find_wall(samp, self.bg, self.circle)
+        self.wall_zone = None
+        if self.wall is not None:
+            self.roi, self.circle, self.wall_zone = dish_roi(self.bg, self.wall)
+        # Marks on the wall line itself (dashes, drops) that a worm's end would stick to. Only
+        # within a few pixels of that line: taken over the whole dish, this also removed a
+        # part of the worm that stays in one place and is faint (100-as_48h_06, head third).
+        self.static = None
+        if self.wall is not None:
+            cx, cy, r = [float(v) for v in self.circle]
+            yy, xx = np.mgrid[:self.bg.shape[0], :self.bg.shape[1]]
+            rr = np.hypot(xx - cx, yy - cy)
+            rw = _wall_radius(self.wall, np.arctan2(yy - cy, xx - cx)) * r
+            self.static = np.where(np.abs(rr - rw) <= 5, static_thin(samp, self.bg), 0).astype(np.float32)
+        self.static0 = None if self.static is None else self.static.copy()
 
-    def mask(self, gray):
-        return segment(gray, self.bg, self.roi, self.thr)[0]
+    def clean_static(self, worm_mask, nsamp=40):
+        """Once it is known where the worm is (the head click): everything else in the dish that
+        is dark all through the video - a thick wall ring, dirt, drops - is not the worm, and is
+        taken off from now on. Whatever touches the worm in this frame is left alone (it may be
+        the worm itself, lying still for the whole video)."""
+        if self.bg is None or self.wall is None:
+            return
+        from .wormseg import absorbance
+        pos = self._pos
+        A = []
+        for i in np.linspace(0, self.nfr - 1, nsamp).astype(int):
+            _, g = self.read(int(i))
+            if g is not None:
+                A.append(absorbance(cv2.GaussianBlur(g, (3, 3), 0), self.bg))
+        self._pos = -2                           # the next read() seeks
+        if len(A) < 10:
+            return
+        S = np.percentile(np.array(A), 20, axis=0).astype(np.float32)     # there in 80 % of frames
+        lab, n = ndi.label(S > 0.4 * self.thr)
+        own = np.unique(lab[ndi.binary_dilation(worm_mask, iterations=10)])
+        add = np.where((lab > 0) & ~np.isin(lab, own), S, 0).astype(np.float32)
+        add = ndi.grey_dilation(add, size=(3, 3))                        # and its soft edge
+        base = self.static0 if self.static0 is not None else np.zeros_like(add)
+        self.static = np.maximum(base, add)
+
+    def mask(self, gray, near=None):
+        """near: where the worm is (working-resolution points), see segment()."""
+        return segment(gray, self.bg, self.roi, self.thr, wall_zone=self.wall_zone, static=self.static,
+                       near=near)[0]
 
     def _ensure_model(self):
         if self.model is None and self.R is not None:
             self.model = WormModel(n=self.npts, R=self.R, L0=self.L0)
+            self.model.set_profile(self.rprof)
         if self.pat is None and self.R is not None:
             self.pat = Pattern(self.R)
+
+    def set_anchors(self, frames, pts):
+        """Bodies drawn by hand (the training labels: frames, and one (k, 2) array of full-
+        resolution points per frame, head first). When tracking reaches such a frame the line
+        is laid along the drawn body: a track that has lost the body gets it back there, and
+        the head is where the user drew it.
+        A drawn body much shorter than the others (under 0.7 x their median length, with at
+        least 5 drawn) is left out: it was most likely drawn only in part, and the line must
+        not be forced onto it. self.anchors_skipped lists those frames."""
+        self.anchors, self.anchors_skipped = {}, []
+        cand = {}
+        for f, p in zip(np.asarray(frames, int), pts):
+            p = np.asarray(p, float)
+            p = p[np.isfinite(p).all(1)] if p.ndim == 2 else p
+            if len(p) >= 5 and 0 <= int(f) < self.nfr:
+                cand[int(f)] = (resample(p / SCALE, self.npts), path_length(p / SCALE))
+        if not cand:
+            return
+        med = float(np.median([L for _, L in cand.values()]))
+        for f, (X, L) in cand.items():
+            if len(cand) >= 5 and L < 0.7 * med:
+                self.anchors_skipped.append(f)
+            else:
+                self.anchors[f] = X
+        self.anchors_skipped.sort()
+
+    def _two_bodies(self):
+        """Half-width of the outline beyond which it must be more than one body thick."""
+        if self.model is not None and self.model.rprof is not None:
+            return 1.6 * max(self.R, float(self.model.rprof.max()))
+        return 1.6 * self.R
+
+    def _max_length(self):
+        """A line longer than this (working px) is not this body: in the hand-drawn bodies
+        of two videos the longest was 1.32 x the length at the start."""
+        L = max(self.L0 or 0.0, self.model.L0 or 0.0)
+        return 1.45 * L if L > 0 else None
+
+    def learn_profile(self, extra=None, progress=None):
+        """Measure how wide the body is along its length (head to tail) on the bodies drawn
+        by hand: at least 8 of them in which the body does not touch itself. Used only when
+        the body is clearly uneven (thickest part more than 1.5 x the usual half-width): then
+        the line gets that width profile instead of one width (see WormModel.set_profile).
+        Without enough drawn bodies nothing changes. Returns True if a profile is now in use."""
+        self._ensure_model()
+        if self.model is None:
+            return False
+        lines = []
+        if extra is not None and 'lab_frames' in extra:
+            for f, p in zip(np.asarray(extra['lab_frames'], int), extra['lab_pts']):
+                p = np.asarray(p, float)
+                p = p[np.isfinite(p[:, 0])]
+                if len(p) < 5 or not 0 <= int(f) < self.nfr:
+                    continue
+                X = resample(p / SCALE, self.npts)
+                D = np.sqrt(((X[:, None] - X[None]) ** 2).sum(-1))
+                far = np.abs(np.subtract.outer(np.arange(self.npts), np.arange(self.npts))) >= 6
+                if D[far].min() >= 4.0 * self.R:          # lies open: no part beside another
+                    lines.append((int(f), X))
+        prof = []
+        for j, (f, X) in enumerate(sorted(lines, key=lambda t: t[0])):
+            _, g = self.read(f)
+            if g is None:
+                continue
+            m = self.mask(g, X)
+            if not m.any():
+                continue
+            dt = cv2.distanceTransform(m.astype(np.uint8), cv2.DIST_L2, 5)
+            prof.append(ndi.map_coordinates(dt, [X[:, 1], X[:, 0]], order=1, mode='nearest'))
+            if progress:
+                progress(j + 1, len(lines))
+        self._pos = -2
+        if len(prof) < 8:
+            return self.rprof is not None
+        r = uniform_filter1d(np.median(np.array(prof), axis=0), 5, mode='nearest')
+        if r.max() <= 1.5 * self.R:
+            self.rprof = None                  # an even body: one width, as always
+        else:
+            self.rprof = np.maximum(r, 0.35 * self.R)
+        self.model.set_profile(self.rprof)
+        return self.rprof is not None
 
     def _end_states(self, m, X):
         return (*end_state(m, X, self.model.r, self.R),
@@ -122,7 +317,8 @@ class Tracker:
             _, g = self.read(int(i))
             if g is None:
                 continue
-            self.ES[i] = self._end_states(self.mask(g), self.CL[i].astype(float) / SCALE)
+            X = self.CL[i].astype(float) / SCALE
+            self.ES[i] = self._end_states(self.mask(g, X), X)
             if progress and j % 50 == 0:
                 progress(j, len(todo))
 
@@ -170,20 +366,27 @@ class Tracker:
         _, g = self.read(i)
         if g is None:
             raise RuntimeError(f'cannot read frame {i}')
-        m = self.mask(g)
+        m = self.mask(g, None if head_xy_full is None else np.asarray(head_xy_full, float) / SCALE)
         if m.sum() == 0:
             raise RuntimeError('no worm found in this frame (check the threshold)')
+        if head_xy_full is not None and self.wall is not None:
+            self.clean_static(m)
+            _, g = self.read(i)
+            m = self.mask(g, np.asarray(head_xy_full, float) / SCALE)
         sk, _, _, _ = skeleton_graph_info(m)
         path = longest_trail(sk)
         if path is None or len(path) < 10:
             raise RuntimeError('could not trace the body in this frame; try another frame')
         path = uniform_filter1d(path, 5, axis=0, mode='nearest')
         if self.R is None:
-            self.R = float(np.median(ndi.distance_transform_edt(m)[sk]))
+            dt = ndi.distance_transform_edt(m)
+            self.R = float(np.median(dt[sk]))
+            self.wmax0 = float(dt.max())
             self.L0 = 1.03 * float(np.sum(np.linalg.norm(np.diff(path, axis=0), axis=1)))
         self._ensure_model()
         self.model.set_net(None)
         X, q = self.model.fit(m, resample(path, self.npts), None, maxiter=400)
+        X, q = self._refine(m, X, q)
         if head_xy_full is not None:
             h = np.asarray(head_xy_full, float) / SCALE
             if np.linalg.norm(X[-1] - h) < np.linalg.norm(X[0] - h):
@@ -200,7 +403,208 @@ class Tracker:
         return X, q
 
     # ---- tracking ----------------------------------------------------------------------
+    def _unfold(self, m, X, q):
+        """When the whole body lies open as one plain line (no loop, at most short side spurs,
+        nowhere wider than a single body), the fitted line must run along it exactly once. If it is clearly
+        longer than the body, the spare length has been tucked away as a fold or loop (this
+        happens when the worm shortens): the line is then laid along the outline's middle
+        afresh, keeping which end is the head. Only for projects started with this version
+        (they store the body's width), so that older projects track exactly as before."""
+        if self.wmax0 is None:
+            return X, q
+        dt = ndi.distance_transform_edt(m)
+        if dt.max() > 1.2 * self.wmax0:
+            return X, q
+        sk, ends, branches, holes = skeleton_graph_info(m)
+        if holes or len(ends) < 2:
+            return X, q
+        Lf = float(np.linalg.norm(np.diff(X, axis=0), axis=1).sum())
+        if Lf <= 1.08 * (1.15 * sk.sum() + 1.5 * self.R):
+            return X, q                       # cheap test first: no spare length to speak of
+        path = longest_trail(sk)
+        if path is None or len(path) < 10 or len(path) < 0.9 * sk.sum():
+            return X, q                       # more than short side spurs: not a plain line
+        Ls = float(np.linalg.norm(np.diff(path, axis=0), axis=1).sum()) + 1.5 * self.R
+        if Lf <= 1.08 * Ls:
+            return X, q
+        Xs = resample(path, self.model.n)
+        if (np.linalg.norm(Xs[0] - X[-1]) + np.linalg.norm(Xs[-1] - X[0])
+                < np.linalg.norm(Xs[0] - X[0]) + np.linalg.norm(Xs[-1] - X[-1])):
+            Xs = Xs[::-1].copy()
+        L_keep = self.model.L0
+        self.model.L0 = Ls
+        try:
+            X2, q2 = self.model.fit(m, Xs, None, maxiter=80, use_tips=False)
+        finally:
+            self.model.L0 = L_keep
+        if q2[0] >= q[0] - 0.02:
+            self.model.L0 = 0.9 * L_keep + 0.1 * Ls        # the body really is shorter now
+            return X2, q2
+        return X, q
+
+    def _shorten(self, m, X, q):
+        """A line much longer than the body can be has been led astray (along the dish wall,
+        or doubled back on itself to fill an outline that is wider than the body there). If
+        the outline's own middle line is a plausible body, the line is laid along that afresh,
+        keeping which end is the head."""
+        Lmax = self._max_length()
+        Lf = path_length(X)
+        if Lmax is None or Lf <= Lmax:
+            return X, q
+        sk = skeleton_graph_info(m)[0]
+        path = longest_trail(sk)
+        if path is None or len(path) < 10:
+            return X, q
+        path = uniform_filter1d(path, 5, axis=0, mode='nearest')
+        Ls = path_length(path) + 1.5 * self.R
+        if not 0.7 * Lmax / 1.45 <= Ls <= Lmax:
+            return X, q
+        Xs = resample(path, self.model.n)
+        if (np.linalg.norm(Xs[0] - X[-1]) + np.linalg.norm(Xs[-1] - X[0])
+                < np.linalg.norm(Xs[0] - X[0]) + np.linalg.norm(Xs[-1] - X[-1])):
+            Xs = Xs[::-1].copy()
+        X2, q2 = self.model.fit(m, Xs, None, maxiter=80, use_tips=False)
+        if path_length(X2) <= Lmax and q2[0] >= q[0] - 0.08:
+            return X2, q2
+        return X, q
+
+    def _refine(self, m, X, q):
+        """With a network loaded: lay the line along the network's trace where that is clearly
+        better (a coiled worm, see _follow_net). Used for a frame that is fitted on its own."""
+        if self.nh is None:
+            return X, q
+        net = self._net(m)
+        if net is None:
+            return X, q
+        self.model.set_net(net)
+        ys, xs = np.nonzero(m)
+        self.model.coiled = bool(
+            float(np.hypot(np.ptp(xs), np.ptp(ys))) < 0.7 * 1.1 * len(net['pts'])
+            or cv2.distanceTransform(m.astype(np.uint8), cv2.DIST_L2, 3).max() > self._two_bodies())
+        L_keep = self.model.L0
+        X2, q2 = self._follow_net(m, net, X, q)
+        if X2 is X:
+            self.model.L0 = L_keep
+        self.model.set_net(None)
+        self.model.coiled = False
+        return X2, q2
+
+    def refine_frame(self, i):
+        """Re-lay the stored line of frame i along the network's trace if that is clearly better
+        (the first frame of a track is fitted before the network can help)."""
+        X = self.CL[i]
+        if self.nh is None or not np.isfinite(X).all():
+            return
+        self._ensure_model()
+        _, g = self.read(i)
+        X = X.astype(float) / SCALE
+        m = self.mask(g, X)
+        if not m.any():
+            return
+        self.model.prepare(m)
+        q = self.model.quality(X)
+        X2, q2 = self._refine(m, X, q)
+        if X2 is not X:
+            if np.linalg.norm(X2[0] - X[0]) > np.linalg.norm(X2[-1] - X[0]):
+                X2 = X2[::-1].copy()                   # keep head and tail as they were
+            self.CL[i] = X2 * SCALE
+            self.Q[i] = q2
+
+    def smooth(self, a=0, b=None, win=7):
+        """Steady the line over time. From frame to frame the fit trembles a little, and now and
+        then it jumps somewhere for a frame or two and back - a worm does neither within a
+        quarter of a second. Each point of the line takes the median of its positions over
+        `win` frames (which removes jumps shorter than half of that), followed by a light
+        average. Slower, real movement is kept."""
+        b = self.nfr if b is None else min(b, self.nfr)
+        a = max(a - win, 0)
+        b = min(b + win, self.nfr)
+        ok = np.isfinite(self.CL[a:b, 0, 0])
+        if ok.sum() < win:
+            return
+        cut = ok.astype(int)
+        cuts = [f - a for f in self._turned if a < f < b]           # head and tail turned round
+        edges = np.flatnonzero(np.diff(np.r_[0, cut, 0]))           # there: two stretches
+        pairs = []
+        for s0, s1 in zip(edges[::2], edges[1::2]):
+            inner = sorted(c for c in cuts if s0 < c < s1)
+            pairs += list(zip([s0] + inner, inner + [s1]))
+        for s0, s1 in pairs:                                        # each unbroken stretch
+            if s1 - s0 < win:
+                continue
+            C = self.CL[a + s0:a + s1].astype(np.float64)
+            C = ndi.median_filter(C, size=(win, 1, 1), mode='nearest')
+            C = ndi.convolve1d(C, np.array([0.25, 0.5, 0.25]), axis=0, mode='nearest')
+            self.CL[a + s0:a + s1] = C
+
+    def _explained(self, net, X):
+        """Share of the network's body trace that the fitted line runs along."""
+        if net is None:
+            return 1.0
+        ys, xs = np.nonzero(net['mid'] > 0.5)
+        if len(xs) < 30:
+            return 1.0
+        Z = np.repeat(X, 2, axis=0)[:-1].copy()        # the line, twice as densely
+        Z[1::2] = 0.5 * (X[:-1] + X[1:])
+        d2 = ((xs[:, None] - Z[None, :, 0]) ** 2 + (ys[:, None] - Z[None, :, 1]) ** 2).min(1)
+        return float((d2 <= (0.6 * self.R) ** 2).mean())
+
+    def _follow_net(self, m, net, X, q):
+        """A coiled worm: the outline is one blob and says little about how the body runs in
+        it, but the network draws the body through the coil. When the fitted line leaves a
+        good part of that trace unexplained (it takes a short cut through the coil), the trace
+        is followed from the head tip to the tail tip, through the crossings, and the line is
+        laid along that route; its length becomes the line's length."""
+        if not self.model.coiled:                      # a worm lying free is the fit's business
+            return X, q
+        ex = self._explained(net, X)
+        Lf = float(np.linalg.norm(np.diff(X, axis=0), axis=1).sum())
+        Lt = 1.1 * len(net['pts'])                     # about the length of the network's trace
+        if ex >= 0.82 and Lf >= 0.85 * Lt:
+            return X, q
+        tips = net['tips']
+        if len(tips) < 2:
+            return X, q
+        ih, it = int(np.argmax(tips[:, 3])), int(np.argmax(tips[:, 4]))
+        if ih == it or tips[ih, 3] < 0.5 or tips[it, 4] < 0.5:
+            return X, q
+        from .nethelper import trace_midline
+        route, cov = trace_midline(net['mid'], tips[ih, :2], tips[it, :2], self.R)
+        if route is None or cov < 0.95:
+            return X, q
+        Lr = float(np.linalg.norm(np.diff(route, axis=0), axis=1).sum())
+        if Lr < 0.9 * Lf:
+            return X, q
+        ref = getattr(self, '_route_len', None)
+        if ref is None:
+            ref = self._route_len = deque(maxlen=40)
+        if len(ref) >= 5 and not 0.75 * np.median(ref) <= Lr <= 1.3 * np.median(ref):
+            return X, q                                # not the length this body has had so far
+        ref.append(Lr)
+        Xs = resample(route, self.model.n)
+        if (np.linalg.norm(Xs[0] - X[-1]) + np.linalg.norm(Xs[-1] - X[0])
+                < np.linalg.norm(Xs[0] - X[0]) + np.linalg.norm(Xs[-1] - X[-1])):
+            Xs = Xs[::-1].copy()
+        L_keep = self.model.L0
+        self.model.L0 = Lr
+        # the route itself is the line: a fit would only round its tight turns off again
+        X2, e2 = Xs, self._explained(net, Xs)
+        self.model.prepare(m)
+        q2 = self.model.quality(X2)
+        if e2 > ex + 0.05 or (e2 >= ex - 0.02 and Lr > 1.1 * Lf):
+            return X2, q2
+        self.model.L0 = L_keep
+        return X, q
+
     def track(self, start, stop, stop_flag=lambda: False, progress=None, every=5):
+        """Track frames start+1 .. stop-1 (see _track), then steady the line over time."""
+        self.refine_frame(start)
+        r = self._track(start, stop, stop_flag, progress, every)
+        last = int(r) if r is not None else stop
+        self.smooth(start, last)
+        return r
+
+    def _track(self, start, stop, stop_flag=lambda: False, progress=None, every=5):
         """Track frames start+1 .. stop-1, starting from the fit stored at `start`.
         The darkness pattern along the body judges head/tail: it chooses between
         alternative fits and relabels a stretch whose labels contradict it.
@@ -214,27 +618,56 @@ class Tracker:
         recent_m = deque(maxlen=90)       # recent (frame, margin)
         recent_v = deque(maxlen=60)       # recent (frame, network vote on the labels)
         t0 = time.time()
+        alag = max(1, int(round(self.fps)))                # activity looks one second back
+        ahist = deque(maxlen=alag + 1)
         for i in range(start + 1, stop):
             if stop_flag():
                 return i
             s, g = self.read(i)
             if g is None:
                 return i
-            m = self.mask(g)
+            anchor = self.anchors.get(i) if self.anchors else None
+            m = self.mask(g, Xprev if anchor is None else anchor)
+            ahist.append((i, m))
+            if m.any():
+                ys_, xs_ = np.nonzero(m)
+                self.MC[i] = (xs_.mean() * SCALE, ys_.mean() * SCALE)
+            if ahist[0][0] == i - alag and m.any():
+                self.AC[i] = (m & ~ahist[0][1]).sum() / m.sum()
             if m.sum() == 0:
                 self.Q[i] = 0
                 continue
             A = self._absorb(g)
             net = self._net(m)
             self.model.set_net(net)
+            # coiled or folded: the outline is clearly shorter than the body the network traces
+            # in it, or somewhere clearly wider than one body
+            self.model.coiled = False
+            if net is not None:
+                ys, xs = np.nonzero(m)
+                extent = float(np.hypot(np.ptp(xs), np.ptp(ys)))
+                self.model.coiled = bool(
+                    extent < 0.7 * 1.1 * len(net['pts'])
+                    or cv2.distanceTransform(m.astype(np.uint8), cv2.DIST_L2, 3).max() > self._two_bodies())
             judge = lambda Z: pat.score(pat.profile(A, Z))
-            X, q = self.model.fit(m, Xprev + 0.5 * (Xprev - Xpp), Xprev, maxiter=60)
-            if q[0] < 0.75:
+            if anchor is not None:            # a body drawn by hand: that is the line here
+                self.model.prepare(m)
+                X, q = anchor.copy(), self.model.quality(anchor)
+                if (np.linalg.norm(X[0] - Xprev[-1]) + np.linalg.norm(X[-1] - Xprev[0])
+                        < np.linalg.norm(X[0] - Xprev[0]) + np.linalg.norm(X[-1] - Xprev[-1])):
+                    self.events.append(int(i))        # the labels were the other way round until here
+                    self._turned.add(int(i))
+                Xprev = Xpp = X
+                rr_wait, rr_fail = 3, 0       # and nothing may re-route it right away
+                recent_m.clear(); recent_s.clear(); recent_v.clear()
+            else:
+                X, q = self.model.fit(m, Xprev + 0.5 * (Xprev - Xpp), Xprev, maxiter=60)
+            if anchor is None and q[0] < 0.75:
                 X2, q2 = self.model.fit(m, Xprev, Xprev, maxiter=150)
                 if q2[0] > q[0]:
                     X, q = X2, q2
             sX = judge(X)
-            if recent_s and np.isfinite(sX) and sX < np.median(recent_s) - 0.3:
+            if anchor is None and recent_s and np.isfinite(sX) and sX < np.median(recent_s) - 0.3:
                 # sudden loss of pattern match: try again without the tip attraction
                 X2, q2 = self.model.fit(m, Xprev, Xprev, maxiter=100, use_tips=False)
                 s2 = judge(X2)
@@ -248,12 +681,26 @@ class Tracker:
                 rr_wait -= 1
             else:
                 self.model.rr_tried = False
-                X, q, changed = reroute(self.model, m, X, q, judge=judge)
-                if self.model.rr_tried and not changed:
+                if getattr(self, 'rough', False):
+                    # a rough first track (to be redone with the network): re-routing an end
+                    # is by far the most expensive step, so only a short attempt now and then
+                    X, q, changed = reroute(self.model, m, X, q, judge=judge, maxiter=60, ks=(0, 10),
+                                            Lmax=self._max_length())
+                    rr_wait = 12
+                else:
+                    X, q, changed = reroute(self.model, m, X, q, judge=judge, Lmax=self._max_length())
+                if getattr(self, 'rough', False):
+                    pass
+                elif self.model.rr_tried and not changed:
                     rr_fail += 1
                     rr_wait = min(2 * rr_fail, 8)
                 else:
                     rr_fail = 0
+            if i % 6 == 0 and anchor is None:      # (costs a skeleton of the outline each time)
+                X, q = self._unfold(m, X, q)
+                X, q = self._shorten(m, X, q)
+            if net is not None and anchor is None and (i % 3 == 0 or i <= start + 3):
+                X, q = self._follow_net(m, net, X, q)
             z = pat.profile(A, X)
             mg = pat.margin(z)
             sX = pat.score(z)
@@ -353,23 +800,36 @@ class Tracker:
             self.pat.reset()
         return ranges
 
+    def activity_job(self):
+        """Everything measure_activity() needs, so that it can run beside the window."""
+        return dict(path=self.path, size=self.size, bg=self.bg, roi=self.roi, thr=self.thr,
+                    wall_zone=self.wall_zone, static=self.static, fps=self.fps, nfr=self.nfr,
+                    tracked=np.isfinite(self.CL[:, 0, 0]), CL=self.CL.copy())
+
     def clear_from(self, i):
         self.CL[i:] = np.nan
         self.Q[i:] = np.nan
         self.PM[i:] = np.nan
         self.ES[i:] = np.nan
         self.NC[i:] = np.nan
+        self.AC[i:] = np.nan
+        self.MC[i:] = np.nan
         self.events = [e for e in self.events if e < i]
 
     # ---- persistence -------------------------------------------------------------------
     def save(self, fn, extra=None):
         d = dict(video=self.path, npts=self.npts, thr=self.thr, CL=self.CL, Q=self.Q,
-                 PM=self.PM, ES=self.ES, NC=self.NC, events=np.array(self.events, int),
+                 PM=self.PM, ES=self.ES, NC=self.NC, AC=self.AC, MC=self.MC, events=np.array(self.events, int),
                  pat_buf=self.pat.state() if self.pat is not None else np.zeros((0, 1)),
                  fps=self.fps, bg=self.bg if self.bg is not None else np.zeros(0),
                  circle=np.array(self.circle if self.circle is not None else [np.nan] * 3, float),
+                 wall=np.asarray(self.wall if self.wall is not None else [np.nan], float),
+                 static=(self.static if self.static is not None else np.zeros(0)).astype(np.float16),
+                 static0=(self.static0 if self.static0 is not None else np.zeros(0)).astype(np.float16),
                  R=np.nan if self.R is None else self.R,
-                 L0=np.nan if self.L0 is None else self.L0)
+                 L0=np.nan if self.L0 is None else self.L0,
+                 wmax0=np.nan if self.wmax0 is None else self.wmax0,
+                 rprof=np.zeros(0) if self.rprof is None else np.asarray(self.rprof, float))
         d.update(extra or {})
         np.savez_compressed(fn, **d)
 
@@ -382,19 +842,36 @@ class Tracker:
         if D['bg'].size:
             tr.bg = D['bg'].astype(np.float32)
             tr.roi, tr.circle = dish_roi(tr.bg)
+            w = np.atleast_1d(D['wall']).astype(float) if 'wall' in D.files else np.array([np.nan])
+            if np.all(np.isfinite(w)):                    # older projects: no wall
+                tr.wall = w
+                tr.roi, tr.circle, tr.wall_zone = dish_roi(tr.bg, w)
+            if 'static' in D.files and D['static'].size:
+                tr.static = D['static'].astype(np.float32)
+                tr.static0 = (D['static0'] if 'static0' in D.files and D['static0'].size else D['static']).astype(np.float32)
         if np.isfinite(D['R']):
             tr.R, tr.L0 = float(D['R']), float(D['L0'])
+            if 'wmax0' in D.files and np.isfinite(D['wmax0']):
+                tr.wmax0 = float(D['wmax0'])
+            if 'rprof' in D.files and D['rprof'].size == tr.npts:
+                tr.rprof = D['rprof'].astype(float)
         if 'PM' in D.files:
             tr.PM[:n] = D['PM'][:n]
             tr.events = [int(e) for e in D['events']]
         if 'NC' in D.files:
             tr.NC[:n] = D['NC'][:n]
+        if 'AC' in D.files:
+            tr.AC[:n] = D['AC'][:n]
+        if 'MC' in D.files:
+            tr.MC[:n] = D['MC'][:n]
         if 'ES' in D.files:
             tr.ES[:n] = D['ES'][:n]
         tr._ensure_model()
         if tr.pat is not None and 'pat_buf' in D.files and D['pat_buf'].shape[0]:
             tr.pat.set_state(D['pat_buf'])
         extra = {k: D[k] for k in D.files if k not in
-                 ('video', 'npts', 'thr', 'CL', 'Q', 'fps', 'bg', 'circle', 'R', 'L0', 'PM',
-                  'events', 'pat_buf', 'ES', 'NC')}
+                 ('video', 'npts', 'thr', 'CL', 'Q', 'fps', 'bg', 'circle', 'wall', 'static', 'static0', 'wmax0', 'rprof', 'R', 'L0', 'PM',
+                  'events', 'pat_buf', 'ES', 'NC', 'AC', 'MC')}
+        if 'lab_frames' in extra and 'lab_pts' in extra:
+            tr.set_anchors(extra['lab_frames'], extra['lab_pts'])
         return tr, extra

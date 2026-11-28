@@ -37,7 +37,10 @@ python -c "import numpy, scipy, skimage, cv2, PySide6, pyqtgraph" || goto :fail
 
 echo.
 echo Installed. Start the program with start.bat
-echo (For an NVIDIA graphics card, install the CUDA build of PyTorch: see https://pytorch.org/get-started/locally/)
+echo.
+echo NVIDIA graphics card? For fast tracking and for training on this computer, install the CUDA build
+echo of PyTorch into the environment "wormtrack": choose it at https://pytorch.org/get-started/locally/
+echo and run the pip line it gives after "conda activate wormtrack".
 pause
 exit /b 0
 

@@ -17,6 +17,7 @@ env_name.txt
 *.npz
 *.npy
 *.pt
+!wormtrack/resources/wormnet_default.pt
 *.pkl
 *.csv
 *.xlsx

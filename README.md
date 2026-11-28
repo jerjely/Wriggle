@@ -52,8 +52,8 @@ macOS:    /Applications/Wriggle.app/Contents/MacOS/Wriggle --selftest --log self
 ### What is and is not inside the installer
 
 - **Inside:** everything needed to track, validate, label and analyse, including PyTorch (CPU), so a trained network works straight away.
-- **Not inside: a trained network.** There is no general worm network yet. Without one, Wriggle tracks from the body outline and the food pattern, which is enough for many recordings. For the difficult ones you train a network on your own labelled frames (see below).
-- **Not inside: training and GPU tracking.** Training needs a graphics card, so it runs from source: on Google Colab with `Wriggle_Colab.ipynb`, or on a computer with an NVIDIA card. The installed app uses the processor only; tracking with a network then runs at about 1–2 frames per second.
+- **Inside: a trained network** (`wormnet_default.pt`), used when no network of your own lies next to the video or in the folder `Wriggle` in your home folder. It was trained on 674 hand-drawn bodies from five recordings of one setup (one earthworm in a petri dish, 2592×1944); on frames kept aside from those recordings it finds the head in 87 % and the tail in 80 %. On recordings that look different it may do worse: validate, and if needed train it further on your own labelled frames (see below).
+- **Not inside: PyTorch for NVIDIA graphics cards** (it would add several GB). The installed app uses the processor, and on a Mac with Apple silicon also its graphics processor. Tracking with the network then runs at about 1–2 frames per second on the processor, and training there takes many hours. To use an NVIDIA card for tracking and training, install from source (below) with the CUDA build of PyTorch; otherwise train and track on Google Colab.
 
 ## Install from source (development)
 
@@ -102,6 +102,12 @@ macOS: the first time, right-click `start.command` → Open. For an NVIDIA card,
 8. **Analyse.** Drag the blue region on the top plot (or type the range) to set the
    analysis window. The table updates live. Export per-frame CSV, summary CSV, overlay video.
 
+9. **Leave out a stretch by hand.** Go to the first frame of a stretch you do not want in the
+   analysis (a knot, a touched dish), press "Leave out from this frame…" in group 5 (or X),
+   go to its last frame and press it again. The stretch turns grey on the plots and is left
+   out of the table, the Results and Compare tabs and the CSV. "Put back the stretch here"
+   undoes it. The track itself is not changed, and the stretches are saved in the project.
+
 ## Head/tail check and validation
 - **Head/tail plot.** The gut contents make a dark/light pattern along the body that stays
   with the worm. The tracker compares it in both orientations every frame: above 0 the
@@ -114,7 +120,9 @@ macOS: the first time, right-click `start.command` → Open. For an NVIDIA card,
   The app reports how often head/tail are right and how far the tracked ends are from
   your clicks. Clicks are saved in the project and re-scored after any re-tracking;
   green dots / red crosses in the Head/tail plot mark them. "Go to next disagreement"
-  jumps to frames where the track and your clicks differ.
+  jumps to frames where the track and your clicks differ. Frames with a hand-drawn body,
+  and the three frames either side, are never offered: the line is laid along the drawing
+  there, so they would always agree.
 
 ## WormNet: a network for the cases the outline cannot show
 
@@ -124,31 +132,57 @@ The routine for a new video:
 
 1. Track it (outline, food pattern and, if you have one, a network).
 2. Validate with about 40 clicks. If head and tail are right, analyse.
-3. Only if validation fails: label 30–50 of the frames that went wrong, train on Colab, track again, validate again.
+3. Only if validation fails: label 30–50 of the frames that went wrong, export for Colab, train and track there, validate again.
 
 ### Labelling difficult frames (makes the network better)
 In Wriggle, group 7 "Labelling": set the analysis range, choose a number of frames and press
-"Start labelling". The app picks mostly frames where a tip is not seen, shows them enlarged and
+"Start labelling". The app picks mostly frames where a tip is not seen, shows them (the whole dish, so no part of the worm is cut off; zoom in with the wheel) and
 without the fitted line, and you draw the body from the HEAD to the TAIL: press on the head,
 drag along the body, release on the tail. Single clicks also add points, and strokes and clicks
 can be mixed. With "Snap strokes to the body centre" on, a stroke is pulled to the middle of the
 body where it is a single strand, and kept as drawn where the body touches or overlaps itself.
 Right-click or Backspace undoes the last stroke or click, Enter accepts, S skips a frame you
 cannot read. Hold Space and drag to move the view; the mouse wheel zooms. Labels are
-saved in the project. Every fourth labelled frame is kept aside and never trained on: those
+saved in the project. To check them, "Next label" / "Previous label" step through the frames
+with a drawn body (yellow line, head = larger dot); "Delete label on this frame" removes a wrong
+one and "Delete all labels…" removes every label of the video. After deleting, export for Colab
+again so the training pack in Drive is rebuilt without them. Every fourth labelled frame is kept aside and never trained on: those
 frames are the test.
 
-### Training
+The drawn bodies also help the tracker directly, without any training. When tracking reaches a
+frame with a drawn body, the line is laid along it, so a track that has lost the body gets it
+back there. And if the worm is clearly thicker in one part than elsewhere (thickest part more
+than 1.5 times the usual half-width, measured on at least 8 drawn bodies that do not touch
+themselves), the line is given that width along its length instead of one width for all of it;
+otherwise the thick part is never covered and the fit doubles the line back on itself. The
+command-line tracker (and so Colab) measures this by itself and stores it in the project.
 
-With the labels in the project, from the source folder:
+### Tracking and training on Google Colab
 
-1. `python -m wormnet.prepare gili01_wormtrack.npz gili01.avi --scale 2` writes the training pack `gili01_wormtrack_pack_s2.npz` (several videos give several packs).
-2. Put the pack, the video and the project into Google Drive, open `Wriggle_Colab.ipynb` in Google Colab with a GPU runtime and run it from top to bottom. It trains the network, tracks the video with it and writes both results to the Drive folder `Wriggle`. Each epoch prints how often head and tail are found on the held-out frames, and only a network that beats the one it started from is saved.
-3. On your own NVIDIA computer the same is `python -m wormnet.train *_pack_s2.npz --epochs 15 --out wormnet.pt` (add `--resume old.pt` to continue from an existing network). `python -m wormnet.evaluate <pack> <network.pt …>` scores existing networks on the held-out frames.
+Tracking with a network is slow without a graphics card (1–2 frames per second), and training needs one. Both run on Google Colab:
+
+1. In Wriggle, open the video, set the head on one frame and save. The video does not have to be tracked.
+2. Press **Export for Google Colab…** (group 3). It writes a folder `Wriggle_Colab` with the project, the video, the network in use, the notebook and, if the project is tracked and has hand labels, the training pack.
+3. Put that folder into Google Drive, open `Wriggle_Colab.ipynb` from it in Colab with a GPU runtime and run the cells. Part 2 trains (skip it without a pack), part 3 tracks.
+4. The results appear in the Drive folder `Wriggle`: the tracked project and, after training, the network. Put the project next to the video and open it in Wriggle.
+
+A new project is tracked frame by frame from the frame where the head was set, at roughly 3 frames per second. A project that is already tracked is tracked again in pieces on all cores, about ten times faster. During training each epoch prints how often head and tail are found on the held-out frames, and only a network that beats the one it started from is saved.
+
+### Training on your own computer
+
+**Train the network on this computer…** (group 7) does the same as part 2 of the notebook, on your machine: it builds the training pack of the open video, adds the packs of every video trained here before (kept in `Wriggle/training` in your home folder), trains the network in use further and saves the result as `Wriggle/wormnet_trained.pt` in your home folder, where the app finds it by itself. As on Colab, only a network that beats the starting one on the frames kept aside replaces it. The button tells you what it will train on:
+
+- **NVIDIA graphics card:** needs the install from source and the CUDA build of PyTorch (choose it at <https://pytorch.org/get-started/locally/> and run the `pip install` line it gives inside the `wormtrack` environment). About as fast as Colab.
+- **Mac with Apple silicon:** works in the installed app and from source.
+- **Processor only:** possible, but expect many hours; use Colab instead.
+
+To include videos you trained on Colab, copy their `*_pack_s2.npz` files from `Wriggle_Colab` into `Wriggle/training`.
+
+The same from the command line, on a computer with an NVIDIA card: `python -m wormnet.prepare gili01_wormtrack.npz gili01.avi --scale 2` writes the training pack, `python -m wormnet.train *_pack_s2.npz --epochs 15 --out wormnet.pt` trains (add `--resume old.pt` to continue from an existing network), and `python -m wormnet.evaluate <pack> <network.pt …>` scores networks on the held-out frames.
 
 ### Using the trained network
 Put the network file (`wormnet*.pt`) next to the video, or in a folder called `Wriggle` in your home folder; it is loaded when a video
-or project is opened, or use "Load network (wormnet.pt)…". Frames tracked from then on use
+or project is opened (and takes the place of the network that comes with the app), or use "Load network (wormnet.pt)…". Frames tracked from then on use
 it: the model is pulled along the network's midline, ends are routed to the network's tips,
 and a tip counts as seen when the network finds it, even on or along the body. The tracker
 still decides which tip is the head (your click, continuity, food pattern). To apply it to
@@ -165,11 +199,14 @@ python -m wormtrack.cli gili01_wormtrack.npz gili01.avi --jobs 5              (f
 python -m wormtrack.cli gili01_wormtrack.npz gili01.avi --networks wormnet.pt (choose the network)
 ```
 
-Without `--networks`, every `wormnet*.pt` in the current folder is used. `--jobs N` uses N cores: the video is cut into short pieces that are handed out as cores become free. It needs a project that is already tracked throughout (each piece starts from the existing fit at its first frame), and it reports whether the pieces join up. Finished pieces are kept, so if the run is stopped, the same command continues where it left off. On Colab this is part 3 of `Wriggle_Colab.ipynb`.
+Without `--networks`, every `wormnet*.pt` in the current folder is used. `--jobs N` uses N cores: the video is cut into short pieces that are handed out as cores become free. It needs a project that is already tracked throughout (each piece starts from the existing fit at its first frame), and it reports whether the pieces join up. Finished pieces are kept, so if the run is stopped, the same command continues where it left off. A project that is not tracked yet is tracked on one core whatever `--jobs` says. On Colab this is part 3 of `Wriggle_Colab.ipynb`.
 
 ## Measures
 | Column | Meaning |
 |---|---|
+| activity | how much the animal moves, from its outline alone: the share of the body outline (in %) that was not body one second earlier. 0 = lying still, 100 = moved away completely. Needs no fitted line and no tips, so it also holds where the tracking is poor. "Time active" is the share of time it is above 5 % |
+| distance | distance moved so far: the path of the centre of the body outline, added up. Movements smaller than 3 % of the body length are ignored, so a worm that only trembles in place does not collect distance. From the outline alone. The summary gives the distance within the analysis range, per minute, and the net displacement from start to end |
+| centre_x, centre_y | position of the centre of the body outline |
 | length | centreline length |
 | straightness | head-to-tail distance divided by body length: 1 = stretched out, 0 = ends together. Needs both tips, so it is plotted and summarised only where both are seen |
 | compactness | 1 − (spread of the body about its own centre) / (spread of a straight body of the same length): 0 = stretched out, higher = more balled up. Uses the whole body, so it is less sensitive to a misplaced tip |

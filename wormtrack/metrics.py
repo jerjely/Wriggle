@@ -68,7 +68,32 @@ def _speed(p, fps, k):
     return v
 
 
-def compute(CL, fps, px_per_mm=None, width_px=72.0, smooth_s=0.2, ES=None, NC=None):
+def moved_distance(MC, fps, dmin):
+    """Distance moved so far, per frame, from the centre of the body outline.
+    The centre always trembles a little, and adding that up would give a still worm a long
+    path. So the path is counted in steps: only when the (one-second averaged) centre has got
+    further than dmin from where the last step ended does that stretch count, and the next
+    step starts there. Movements smaller than dmin are ignored."""
+    n = len(MC)
+    D = np.full(n, np.nan)
+    C = _nanmovmean(np.asarray(MC, float), max(1, int(round(fps))), axis=0)
+    ok = np.isfinite(C[:, 0])
+    if not ok.any():
+        return D
+    anchor, total = None, 0.0
+    for i in np.flatnonzero(ok):
+        if anchor is None:
+            anchor = C[i]
+        else:
+            d = float(np.hypot(*(C[i] - anchor)))
+            if d >= dmin:
+                total += d
+                anchor = C[i]
+        D[i] = total
+    return D
+
+
+def compute(CL, fps, px_per_mm=None, width_px=72.0, smooth_s=0.2, ES=None, NC=None, AC=None, MC=None):
     """CL: (frames, npts, 2) full-res px, NaN where untracked.
     Returns dict of per-frame arrays. Units: mm if px_per_mm is given, else px."""
     k = px_per_mm or 1.0
@@ -143,6 +168,19 @@ def compute(CL, fps, px_per_mm=None, width_px=72.0, smooth_s=0.2, ES=None, NC=No
                                          M[f'{nm}_hidden'])
     M['valid'] = np.isfinite(CL[:, 0, 0])
     M['unit'] = 'mm' if px_per_mm else 'px'
+    # activity: % of the body outline that was not body one second earlier (from the outline
+    # alone, so it does not depend on the fitted line or on the tips)
+    M['activity'] = (100.0 * np.asarray(AC, float) if AC is not None and len(AC) == len(CL)
+                     else np.full(len(CL), np.nan))
+    # distance moved: path of the outline's centre, ignoring movements under 3 % of body length
+    if MC is not None and len(MC) == len(CL):
+        Lpx = np.nanmedian(M['length']) * k if np.isfinite(M['length']).any() else np.nan
+        dmin = 0.03 * Lpx if np.isfinite(Lpx) else 0.5 * width_px     # 3 % of the body length
+        M['distance'] = moved_distance(MC, fps, dmin) / k
+        M['centre_x'], M['centre_y'] = np.asarray(MC, float)[:, 0] / k, np.asarray(MC, float)[:, 1] / k
+    else:
+        M['distance'] = np.full(len(CL), np.nan)
+        M['centre_x'] = M['centre_y'] = np.full(len(CL), np.nan)
     return M
 
 
@@ -154,19 +192,60 @@ def sweeps(angle, fps, prominence=20.0):
     return np.sort(np.r_[p1, p2])
 
 
-def exclusion_mask(M, mode):
-    """mode: 'none' | 'head' | 'tail' | 'either' -> frames to leave out."""
+def exclusion_mask(M, mode, ranges=None):
+    """Frames to leave out. mode: 'none' | 'head' | 'tail' | 'either' (tip not seen);
+    ranges: stretches left out by hand, as (first frame, last frame) pairs."""
     if mode == 'head':
-        return M['head_hidden'].copy()
-    if mode == 'tail':
-        return M['tail_hidden'].copy()
-    if mode == 'either':
-        return M['head_hidden'] | M['tail_hidden']
-    return np.zeros_like(M['valid'])
+        ex = M['head_hidden'].copy()
+    elif mode == 'tail':
+        ex = M['tail_hidden'].copy()
+    elif mode == 'either':
+        ex = M['head_hidden'] | M['tail_hidden']
+    else:
+        ex = np.zeros_like(M['valid'])
+    if ranges is not None:
+        for a, b in np.asarray(ranges, int).reshape(-1, 2):
+            ex[max(int(a), 0):int(b) + 1] = True
+    return ex
 
 
-def summarize(M, sel, fps, exclude=None):
-    """Summary rows (name, value, unit) for frames where sel & valid & ~exclude."""
+ACTIVE_ABOVE = 5.0        # % of the body per second: above this a frame counts as 'active'
+
+
+def distance_in(M, sa):
+    """(distance moved, net displacement) over the frames sa. Steps that end in a frame left
+    out are not counted."""
+    D = M['distance']
+    step = np.diff(D, prepend=np.nan)
+    m = sa & np.isfinite(step)
+    idx = np.flatnonzero(sa & np.isfinite(M['centre_x']))
+    if not np.isfinite(D[sa]).any() or len(idx) < 2:
+        return np.nan, np.nan
+    net = float(np.hypot(M['centre_x'][idx[-1]] - M['centre_x'][idx[0]], M['centre_y'][idx[-1]] - M['centre_y'][idx[0]]))
+    return float(step[m].sum()), net
+
+
+def activity_rows(M, sa, fps=None):
+    rows = []
+    dist, net = distance_in(M, sa)
+    if np.isfinite(dist):
+        u = M['unit']
+        rows.append(('Distance moved', f'{dist:.1f}', u))
+        if fps and sa.sum() > fps:
+            rows.append(('Distance moved per minute', f'{dist / (sa.sum() / fps) * 60:.1f}', f'{u}/min'))
+        rows.append(('Net displacement (start to end)', f'{net:.1f}', u))
+    a = M['activity'][sa]
+    a = a[np.isfinite(a)]
+    if len(a) < 2:
+        return rows
+    return rows + [('Activity, median', f'{np.median(a):.1f}', '% of body per s'),
+            ('Activity, 95th pct', f'{np.percentile(a, 95):.1f}', '% of body per s'),
+            (f'Time active (activity above {ACTIVE_ABOVE:.0f} %)', f'{100 * np.mean(a > ACTIVE_ABOVE):.0f}', '% of time')]
+
+
+def summarize(M, sel, fps, exclude=None, manual=None):
+    """Summary rows (name, value, unit) for frames where sel & valid & ~exclude.
+    Activity needs no tips, so it only leaves out the stretches excluded by hand (manual)."""
     u = M['unit']
     s0 = sel & M['valid']
     n0 = int(s0.sum())
@@ -181,6 +260,7 @@ def summarize(M, sel, fps, exclude=None):
              if n0 else '–', '% of range'),
             ('Frames excluded', f'{n0 - nf}', ''),
             ('Frames analysed', f'{nf}', ''), ('Duration analysed', f'{nf / fps:.1f}', 's')]
+    rows += activity_rows(M, s0 & ~manual if manual is not None else s0, fps)
     if nf < 2:
         return rows
     dur = nf / fps
@@ -232,7 +312,7 @@ def summarize(M, sel, fps, exclude=None):
     return rows
 
 
-COLUMNS = ['length', 'straightness', 'compactness', 'coiling', 'head_angle', 'tail_angle', 'head_bend', 'tail_bend', 'head_speed',
+COLUMNS = ['activity', 'distance', 'centre_x', 'centre_y', 'length', 'straightness', 'compactness', 'coiling', 'head_angle', 'tail_angle', 'head_bend', 'tail_bend', 'head_speed',
            'tail_speed', 'head_rel_speed', 'tail_rel_speed', 'centroid_speed',
            'head_hidden', 'tail_hidden']
 

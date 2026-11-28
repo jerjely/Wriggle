@@ -13,7 +13,7 @@ VERSION = re.search(r'__version__\s*=\s*"([^"]+)"',
                     open(os.path.join(ROOT, "wormtrack", "_version.py")).read()).group(1)
 NUM_VERSION = re.match(r"\d+(\.\d+){0,2}", VERSION).group(0) if re.match(r"\d", VERSION) else "0.0.0"
 
-hidden = ["wormtrack.selftest", "wormtrack.demo", "wormtrack.export", "wormtrack.cli", "wormnet.model",
+hidden = ["wormtrack.selftest", "wormtrack.demo", "wormtrack.export", "wormtrack.cli", "wormnet.model", "wormnet.data", "wormnet.train",
           "skimage.morphology", "skimage.measure", "scipy.ndimage", "scipy.optimize", "scipy.interpolate",
           "scipy.stats", "scipy.special"]
 hidden += collect_submodules("pyqtgraph", filter=lambda n: "examples" not in n and "jupyter" not in n
@@ -26,8 +26,9 @@ for pkg in ("numpy", "scipy", "scikit-image", "PySide6", "pyqtgraph", "torch"):
     except Exception:
         pass
 
-# PyTorch (CPU) is bundled so that trained networks work in the installed app. Training is
-# done from source (Google Colab), so its extras and everything unrelated stay out.
+# PyTorch (CPU; on Apple silicon it also uses the Mac's graphics processor) is bundled so that
+# trained networks work in the installed app and "Train the network on this computer" can run.
+# For an NVIDIA card the app is installed from source with the CUDA build of PyTorch.
 excludes = ["tkinter", "matplotlib", "IPython", "jupyter", "notebook", "ipykernel", "pytest", "sphinx",
             "PyQt5", "PyQt6", "PySide2", "pandas", "tensorflow", "torchvision", "torchaudio",
             "tensorboard", "caffe2", "numba", "sklearn", "cupy", "dask"]

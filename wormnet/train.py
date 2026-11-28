@@ -29,7 +29,9 @@ def _draw(seed):
     k = int(rng.integers(len(_PACKS)))
     pk = _PACKS[k]
     P = D.random_shape(pk, rng, pk.crop)
-    T = pk.tex[int(rng.integers(len(pk.tex)))]
+    src = pk if len(pk.tex) else _PACKS[int(rng.choice([j for j, q in enumerate(_PACKS) if len(q.tex)]))]
+    T = src.tex[int(rng.integers(len(src.tex)))]      # a pack without textures (e.g. a worm that is
+    #                                                    coiled up all video) borrows another video's
     if rng.random() < 0.5:
         T = np.roll(T, int(rng.integers(-12, 13)), axis=0)
     f = rng.uniform(1.0, 1.3)
@@ -60,6 +62,13 @@ class Stream(IterableDataset):
         self.packs, self.pool, self.p_real, self.seed = packs, pool, p_real, seed
         self.lab = [pk for pk in packs if len(pk.lab_train)]
         self.p_lab = p_lab if self.lab else 0.0
+        # frames where the tracker's own line counts as the truth: only from videos without
+        # enough hand labels. Where the body was drawn by hand, the drawing is the truth.
+        self.real = [pk for pk in packs if len(pk.real_img) and len(pk.lab_train) < 40]
+        if not self.real:
+            self.p_real = 0.0
+            if self.lab:
+                self.p_lab = p_lab + p_real
 
     def __iter__(self):
         info = torch.utils.data.get_worker_info()
@@ -71,7 +80,7 @@ class Stream(IterableDataset):
             if r < self.p_lab:
                 a, t = self.lab[int(rng.integers(len(self.lab)))].labelled(rng)
             elif r < self.p_lab + self.p_real:
-                a, t = self.packs[int(rng.integers(len(self.packs)))].real(rng)
+                a, t = self.real[int(rng.integers(len(self.real)))].real(rng)
             else:
                 j = int(rng.integers(len(img)))
                 pk = self.packs[int(idx[j])]
@@ -136,6 +145,10 @@ def main():
     hold = [(x, t, P, pk.Rw) for pk in packs for x, t, P in pk.holdout()]
     ntrain = sum(len(pk.lab_train) for pk in packs)
     print(f'hand-labelled frames: {ntrain} for training, {len(hold)} held out for testing', flush=True)
+    assert any(len(pk.tex) for pk in packs), 'no pack contains a worm texture: track a video in which the worm lies free'
+    for f, pk in zip(a.packs, packs):
+        print(f'  {os.path.basename(f)}: {len(pk.lab_train) + len(pk.lab_test)} labels, {len(pk.tex)} textures'
+              + ('' if len(pk.tex) else ' (borrows the other videos\' textures)'), flush=True)
     pool = build_pool(a.packs, a.pool, a.workers)
     net = WormNet(a.base).to(dev)
     lr = a.lr
@@ -144,7 +157,10 @@ def main():
         lr = a.lr / 4                      # fine-tuning: gentler steps
     opt = torch.optim.AdamW(net.parameters(), lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, lr, total_steps=a.epochs * a.steps)
-    dl = iter(DataLoader(Stream(packs, pool), batch_size=a.batch, num_workers=a.workers))
+    stream = Stream(packs, pool)
+    print(f'training mix: {100 * stream.p_lab:.0f}% hand-labelled frames, {100 * stream.p_real:.0f}% frames with the '
+          f"tracker's line, {100 * (1 - stream.p_lab - stream.p_real):.0f}% synthetic worms", flush=True)
+    dl = iter(DataLoader(stream, batch_size=a.batch, num_workers=a.workers))
     meta = dict(scale=packs[0].scale, crop=packs[0].crop, Rw=packs[0].Rw, base=a.base)
     last = a.out.replace('.pt', '_last.pt')
     best = -1.0

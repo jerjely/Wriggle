@@ -47,8 +47,14 @@ class Source:
         self.tracked = np.flatnonzero(ok)
         self.trusted = np.flatnonzero(ok & free(0, 1) & free(2, 3) & (tr.PM > 0.2)
                                       & (tr.Q[:, 0] > 0.9))
-        log(f'{len(self.tracked)} tracked frames, {len(self.trusted)} trusted '
-            f'(both ends free, pattern agrees)')
+        note = '(both ends free, pattern agrees)'
+        if len(self.trusted) < 60:            # e.g. a worm on the wall, whose ends are seldom free
+            self.trusted = np.flatnonzero(ok & (tr.Q[:, 0] > 0.88))
+            note = '(well-covered frames: too few with both ends free)'
+        if len(self.trusted) < 60:
+            self.trusted = self.tracked
+            note = '(all tracked frames)'
+        log(f'{len(self.tracked)} tracked frames, {len(self.trusted)} trusted {note}')
 
     def _gray(self, i):
         if getattr(self, '_pos', -2) + 1 != int(i):
