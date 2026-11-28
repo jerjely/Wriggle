@@ -252,8 +252,22 @@ def _gui(ctx, log):
     finally:
         QtWidgets.QFileDialog.getSaveFileName = orig
     shot = os.path.join(ctx['root'], 'window.png')
-    assert w.grab().save(shot) and os.path.getsize(shot) > 20000, 'window could not be drawn'
+    img = w.grab().toImage()
+    # Judged on the picture itself, not on the size of the PNG: a window drawn mostly in flat
+    # colours (as on a headless Windows build machine without fonts) compresses to a small file.
+    assert not img.isNull() and img.width() >= 400 and img.height() >= 300, \
+        f'window could not be drawn (picture {img.width()}x{img.height()})'
+    img.save(shot)
+    small = img.scaled(200, 150).convertToFormat(img.Format.Format_RGB32)
+    ptr = small.constBits()
+    px = np.frombuffer(ptr, np.uint8, count=small.sizeInBytes()).reshape(small.height(), -1)[:, :small.width() * 4]
+    px = px.reshape(small.height(), small.width(), 4)[..., :3].astype(float)
+    ncol = len(np.unique((px // 16).reshape(-1, 3), axis=0))
+    assert px.std() > 3 and ncol >= 8, (f'window drawn blank (picture {img.width()}x{img.height()}, '
+                                        f'{ncol} colours, contrast {px.std():.1f})')
+    shot_note = f'window picture {img.width()}x{img.height()}, {os.path.getsize(shot) / 1e3:.0f} kB, {ncol} colours'
     w.project_fn = None                               # nothing to save on close
     w.close()
     settle()
-    return f'version {APP_VERSION}; frames.csv {out["frames.csv"] / 1e3:.0f} kB, summary.csv {out["summary.csv"] / 1e3:.0f} kB'
+    return (f'version {APP_VERSION}; frames.csv {out["frames.csv"] / 1e3:.0f} kB, '
+            f'summary.csv {out["summary.csv"] / 1e3:.0f} kB; {shot_note}')
