@@ -402,6 +402,119 @@ class Tracker:
         self.pat.update(z, mg if np.isfinite(mg) else 1.0)
         return X, q
 
+    def size_from_lines(self, lines):
+        """Body half-width and length (working px) measured on bodies drawn by hand: lines is a
+        list of (frame, X), X a line from head to tail in working px. The length is the drawn
+        length (median over the frames). The half-width is measured where the body lies free,
+        with nothing beside it: there the outline's half-width along the line is the body's.
+        In a tight coil the gaps between the turns fill in and the outline is one blob, so
+        where the body lies beside another part of itself only half the distance to that part
+        is trusted. Returns (R, L, wmax) or None."""
+        free, local, Ls = [], [], []
+        for f, X in lines:
+            if path_length(X) < 10:
+                continue
+            _, g = self.read(int(f))
+            if g is None:
+                continue
+            X = resample(X, int(np.clip(path_length(X), 50, 600)))    # a point every ~1 px
+            m = self.mask(g, X)
+            if not m.any():
+                continue
+            dt = cv2.distanceTransform(m.astype(np.uint8), cv2.DIST_L2, 5)
+            d = ndi.map_coordinates(dt, [X[:, 1], X[:, 0]], order=1, mode='nearest')
+            arc = np.r_[0, np.cumsum(np.linalg.norm(np.diff(X, axis=0), axis=1))]
+            D = np.sqrt(((X[:, None] - X[None]) ** 2).sum(-1))
+            D[np.abs(arc[:, None] - arc[None]) < np.maximum(4 * d[:, None], 12)] = np.inf
+            c = D.min(1)                          # distance to the nearest other part of the body
+            keep = (arc > 8) & (arc < arc[-1] - 8)   # not the tapering tips
+            d, c = d[keep], c[keep]
+            fr = c > 2.5 * d
+            free.append(d[fr])
+            local.append(float(np.median(np.minimum(d, 0.5 * c))))
+            Ls.append(path_length(X))
+        self._pos = -2
+        if not Ls:
+            return None
+        free = np.concatenate(free) if free else np.zeros(0)
+        self.size_rough = len(free) < 15          # no free body anywhere: the width is only rough
+        if len(free) >= 15:                       # at least ~15 px of body lying free
+            R = float(np.median(free))
+            W = float(np.clip(np.percentile(free, 95), 1.6 * R, 2.7 * R))
+        else:                                     # coiled in every drawn frame
+            R = float(np.median(local))
+            W = 2.0 * R
+        return R, float(np.median(Ls)), W
+
+    def apply_size(self, lines):
+        """Takes the body's width and length from the bodies drawn by hand when none is known
+        yet, or when the stored ones are far from them (length off by more than a third, width
+        by more than half: they were then measured on a coiled frame). Projects whose stored size
+        agrees with the drawings keep it, so they track exactly as before. Returns a note, or ''."""
+        lines = list(lines)
+        if len(lines) > 30:                       # enough for a median, and quick
+            lines = [lines[0]] + lines[1::max(1, (len(lines) - 1) // 29)]
+        self.size_applied = False
+        est = self.size_from_lines(lines)
+        if est is None:
+            return ''
+        R, L, W = est
+        if self.R is not None and self.L0:
+            if 0.75 <= L / self.L0 <= 1.33 and 0.67 <= R / self.R <= 1.5:
+                return ''
+            note = (f'body size taken from your drawn bodies: half-width {self.R:.1f} -> {R:.1f} px, '
+                    f'length {self.L0:.0f} -> {L:.0f} px (working resolution)')
+        else:
+            note = ''
+        self.R, self.L0, self.wmax0 = R, L, W
+        self.size_applied = True
+        self.rprof = None
+        self.model = None
+        self.pat = None
+        self._ensure_model()
+        return note
+
+    def init_from_line(self, i, pts_full):
+        """Starts the track at frame i from a body drawn by hand (full-resolution points, head
+        first). The drawn line is the fit at this frame; the body's width and length come from
+        it (and from the other drawn bodies) unless they are already known and agree.
+        Returns a note about the body size, or ''."""
+        p = np.asarray(pts_full, float)
+        p = p[np.isfinite(p).all(1)]
+        if len(p) < 4:
+            raise RuntimeError('draw the body with at least 4 points, head first')
+        X = resample(p / SCALE, self.npts)
+        _, g = self.read(i)
+        if g is None:
+            raise RuntimeError(f'cannot read frame {i}')
+        m = self.mask(g, X)
+        if m.sum() == 0:
+            raise RuntimeError('no worm found under the drawn line (check the threshold)')
+        if self.wall is not None:
+            self.clean_static(m)
+            _, g = self.read(i)
+            m = self.mask(g, X)
+        lines = [(i, X)] + [(f, Y) for f, Y in self.anchors.items() if f != i]
+        note = self.apply_size(lines)
+        if self.size_applied and getattr(self, 'size_rough', False):
+            note = '; '.join(x for x in (note, 'the worm is coiled in every drawn frame, so its width is only roughly '
+                                         'known: also draw the body on a frame where part of it lies free (the head '
+                                         'or tail sticking out is enough), then track') if x)
+        self._ensure_model()
+        self.model.set_net(None)
+        self.model.prepare(m)
+        q = self.model.quality(X)
+        self.CL[i] = X * SCALE
+        self.Q[i] = q
+        self.ES[i] = self._end_states(m, X)
+        z = self.pat.profile(self._absorb(g), X)
+        if self.pat.ref is not None and self.pat.margin(z) < 0:
+            self.pat.reset()            # the drawing overrules the stored pattern
+        mg = self.pat.margin(z)
+        self.PM[i] = mg
+        self.pat.update(z, mg if np.isfinite(mg) else 1.0)
+        return note
+
     # ---- tracking ----------------------------------------------------------------------
     def _unfold(self, m, X, q):
         """When the whole body lies open as one plain line (no loop, at most short side spurs,
@@ -565,14 +678,37 @@ class Tracker:
         tips = net['tips']
         if len(tips) < 2:
             return X, q
-        ih, it = int(np.argmax(tips[:, 3])), int(np.argmax(tips[:, 4]))
-        if ih == it or tips[ih, 3] < 0.5 or tips[it, 4] < 0.5:
+
+        def pick(col, end):
+            """The head (col 3) or tail (col 4) tip the route should run to: one near where
+            that end of the line already is. In a coil the network sometimes also sees a tip
+            where none is (on a turn, or where the head leaves the coil); the strongest tip
+            anywhere was then taken, and the route went round the coil once more to reach it."""
+            ok = np.flatnonzero(tips[:, col] >= 0.5)
+            if not len(ok):
+                return None
+            near = ok[np.linalg.norm(tips[ok, :2] - end, axis=1) <= 6.0 * self.R]
+            return int(near[np.argmax(tips[near, col])]) if len(near) else None
+
+        ih, it = pick(3, X[0]), pick(4, X[-1])
+        if ih is None or it is None or ih == it:
             return X, q
         from .nethelper import trace_midline
-        route, cov = trace_midline(net['mid'], tips[ih, :2], tips[it, :2], self.R)
-        if route is None or cov < 0.95:
+        # A route much longer than the body has gone round a turn of the coil twice (the tracer
+        # can step across to the next turn where the turns lie close): it is not taken. With
+        # a thin body the tracer looks a little further ahead on a second try.
+        Lmax = self._max_length()
+        route = None
+        for rr in (self.R, 1.5 * self.R):
+            r_, cov = trace_midline(net['mid'], tips[ih, :2], tips[it, :2], rr)
+            if r_ is None or cov < 0.95:
+                continue
+            Lr = path_length(r_)
+            if Lmax is None or Lr <= Lmax:
+                route = r_
+                break
+        if route is None:
             return X, q
-        Lr = float(np.linalg.norm(np.diff(route, axis=0), axis=1).sum())
         if Lr < 0.9 * Lf:
             return X, q
         ref = getattr(self, '_route_len', None)
@@ -586,7 +722,7 @@ class Tracker:
                 < np.linalg.norm(Xs[0] - X[0]) + np.linalg.norm(Xs[-1] - X[-1])):
             Xs = Xs[::-1].copy()
         L_keep = self.model.L0
-        self.model.L0 = Lr
+        self.model.L0 = Lr if Lmax is None else min(Lr, Lmax / 1.45 * 1.33)   # never longer than a body can stretch
         # the route itself is the line: a fit would only round its tight turns off again
         X2, e2 = Xs, self._explained(net, Xs)
         self.model.prepare(m)

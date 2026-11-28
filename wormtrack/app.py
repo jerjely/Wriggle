@@ -1,7 +1,7 @@
 """Wriggle — GUI for tracking a single self-overlapping worm in a dish video.
 
-Workflow: Open video -> (background is built) -> go to a frame where both ends are
-visible -> "Set head" and click the head -> "Track" -> review with the slider ->
+Workflow: Open video -> (background is built) -> "Draw the body here" (head to tail) on any
+frame -> "Track" -> review with the slider ->
 fix identity swaps with "Swap head/tail from here" or re-initialise with
 "Re-track from here" -> set the analysis range -> export CSV.
 """
@@ -694,11 +694,16 @@ class MainWindow(QtWidgets.QMainWindow):
 
         g = QtWidgets.QGroupBox('3. Tracking')
         gl = QtWidgets.QGridLayout(g)
-        self.b_head = QtWidgets.QPushButton('Set head (click on image)')
-        self.b_head.setCheckable(True)
-        self.b_head.setToolTip('Click this, then click the head end of the worm.\n'
-                               'Needed to start or re-track; use a frame where both ends '
-                               'are visible.')
+        self.b_head = QtWidgets.QPushButton('✎ Draw the body here (head → tail)')
+        self.b_head.setToolTip('Starts the track on the frame shown: draw the worm from the HEAD to the TAIL '
+                               '(drag, or click points), then press Enter.\n'
+                               'The drawn line is the fit on this frame, and the body\'s width and length are '
+                               'measured from it, so this works even when the worm is coiled.\n'
+                               'The drawing is also kept as a label (training data). '
+                               'Drawing on a few more frames makes the body size surer.')
+        self.b_head.clicked.connect(self.start_drawing)
+        self._lab_start = False
+        self._start_pending = None
         self.spin_stop = QtWidgets.QSpinBox()
         self.spin_stop.setPrefix('until frame ')
         self.b_track = QtWidgets.QPushButton('▶ Track from current frame')
@@ -732,7 +737,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.b_colab.setToolTip('Tracking with a network is slow without a graphics card. This collects what '
                                 'Google Colab needs into a folder "Wriggle_Colab":\nthe project, the video, the '
                                 'network, the notebook and, if the video is tracked and you labelled frames, the training pack.\n'
-                                'Set the head on one frame first; the video does not have to be tracked.')
+                                'Draw the body on one frame first; the video does not have to be tracked.')
         self.b_colab.clicked.connect(self.export_colab)
         gl.addWidget(self.b_head, 0, 0, 1, 2)
         gl.addWidget(self.spin_stop, 1, 0, 1, 2)
@@ -758,7 +763,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.b_swap = QtWidgets.QPushButton('⇄ Swap head/tail from this frame on')
         self.b_swap.setToolTip('Use when the head and tail labels switched at this frame.')
         self.b_swap.clicked.connect(self.swap_here)
-        self.b_retrack = QtWidgets.QPushButton('↻ Re-track from this frame (uses head click)')
+        self.b_retrack = QtWidgets.QPushButton('↻ Re-track from this frame (draw the body)')
         self.b_retrack.setToolTip('Discards the fit from this frame on, re-initialises from the '
                                   'body outline here and tracks again.')
         self.b_retrack.clicked.connect(self.retrack_here)
@@ -1006,8 +1011,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_circle()
         self._auto_network()
         self._fill_end_states()
-        self.lbl_status.setText('Go to a frame where both ends are visible, click '
-                                '"Set head", click the head, then Track.')
+        self.lbl_status.setText('Press "Draw the body here", draw the worm from the head to the tail, '
+                                'press Enter, then Track.')
         self.set_frame(self.cur, force=True)
 
     def load_network(self, _=None, path=None, quiet=False):
@@ -1722,7 +1727,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 it.setData([], [])
             return
         left = len(self.lab_queue)
-        self.info_text.setText(f'frame {i}   labelling: {self._lab_total - left + 1}/{self._lab_total}'
+        self.info_text.setText(f'frame {i}   draw the body, HEAD first, then Enter' if self._lab_start else
+                               f'frame {i}   labelling: {self._lab_total - left + 1}/{self._lab_total}'
                                '   draw the body, HEAD first')
         self.info_text.setPos(rect.left() + 2, rect.top() + 2)
         self._draw_label(i)
@@ -1784,6 +1790,50 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setFocus()
         self.set_frame(self.lab_queue[0], force=True)
 
+    def start_drawing(self, _=None):
+        """Draw the body on the frame shown, to start (or restart) the track there."""
+        if self.tr is None or self.labelling or self.validating:
+            return
+        if self.worker is not None and self.worker.isRunning():
+            return
+        self.btn_play.setChecked(False)
+        self._lab_start = True
+        self._start_pending = None
+        self.lab_queue, self._lab_total, self.lab_cur = [int(self.cur)], 1, []
+        self.labelling = True
+        self._enh_before = self.chk_enh.isChecked()
+        self.chk_enh.blockSignals(True); self.chk_enh.setChecked(True); self.chk_enh.blockSignals(False)
+        self.lab_groups, self._stroke = [], None
+        for b in (self.b_lab_undo, self.b_lab_done, self.b_lab_skip):
+            b.setEnabled(True)
+        self.lbl_status.setText('Draw the body from the HEAD to the TAIL (drag, or click points), then press Enter. '
+                                'Right-click or Backspace undoes, S cancels. The wheel zooms; hold Space and drag '
+                                'to move the view.')
+        self.setFocus()
+        self.set_frame(self.cur, force=True)
+
+    def _init_from_drawing(self, f, pts):
+        tr = self.tr
+        tr.set_anchors(self.lab_frames, self.lab_pts)
+        X = tr.CL[f]
+        flip = bool(np.isfinite(X).all() and np.linalg.norm(X[0] - pts[-1]) + np.linalg.norm(X[-1] - pts[0])
+                    < np.linalg.norm(X[0] - pts[0]) + np.linalg.norm(X[-1] - pts[-1]))
+        try:
+            note = tr.init_from_line(f, pts)
+        except Exception as e:
+            self.lbl_status.setText(f'The body could not be used at frame {f} ({e}).')
+            return False
+        self.head_click = (float(pts[0][0]) / SCALE, float(pts[0][1]) / SCALE)
+        self._prof_n = None
+        self._recompute()
+        self.set_frame(f, force=True)
+        self.save_project(quiet=True)
+        self.lbl_status.setText(
+            f'Body drawn at frame {f}: tracking starts from it. Press "Track from current frame", or export for Colab.'
+            + (' The labels after this frame were the other way round: re-track from here.' if flip else '')
+            + (f'\n{note[0].upper() + note[1:]}.' if note else ''))
+        return True
+
     def _lab_undo(self):
         if self.labelling and self.lab_cur:
             k = self.lab_groups.pop() if self.lab_groups else 1
@@ -1843,6 +1893,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.lab_frames.pop(k); self.lab_pts.pop(k)
         self.lab_frames.append(int(f))
         self.lab_pts.append(np.array(self.lab_cur, float))
+        if self._lab_start:
+            self._start_pending = (int(f), np.array(self.lab_cur, float))
         if self.project_fn and len(self.lab_frames) % 3 == 0:
             self.save_project(quiet=True)          # keep labels safe during a session
         self._lab_next()
@@ -1852,6 +1904,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self._lab_next()
 
     def _lab_finish(self):
+        start, pending = self._lab_start, self._start_pending
+        self._lab_start, self._start_pending = False, None
         self.labelling = False
         self.lab_queue, self.lab_cur, self.lab_groups, self._stroke = [], [], [], None
         self.b_lab.setText('Start labelling')
@@ -1862,6 +1916,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.vb.autoRange()
         self.set_frame(self.cur, force=True)
         self.vb.autoRange()
+        if start:
+            if pending is not None:
+                self._init_from_drawing(*pending)
+            else:
+                self.lbl_status.setText('Drawing cancelled.')
+            return
         if self.project_fn:
             self.save_project(quiet=True)
 
@@ -1970,18 +2030,24 @@ class MainWindow(QtWidgets.QMainWindow):
                                                               'current frame.')
             return
         if force_init or not np.isfinite(tr.CL[f]).all():
-            if self.head_click is None:
+            if f not in self.lab_frames:
                 QtWidgets.QMessageBox.information(
-                    self, APP_NAME, 'Click "Set head" and then click on the head of the worm '
-                                    'in this frame first.')
+                    self, APP_NAME, 'Draw the body on this frame first: press "Draw the body here", draw the worm '
+                    'from the head to the tail and press Enter.')
                 return
+            tr.set_anchors(self.lab_frames, self.lab_pts)
             try:
-                tr.init_at(f, np.array(self.head_click) * SCALE)
+                tr.init_from_line(f, self.lab_pts[self.lab_frames.index(f)])
             except Exception as e:
                 QtWidgets.QMessageBox.warning(self, APP_NAME, str(e))
                 return
         self.btn_play.setChecked(False)
         tr.set_anchors(self.lab_frames, self.lab_pts)      # bodies drawn by hand lead the line
+        if tr.anchors:
+            note = tr.apply_size(list(tr.anchors.items()))
+            if note:
+                self._prof_n = None
+                self.statusBar().showMessage(note[0].upper() + note[1:] + '.', 15000)
         if len(self.lab_frames) >= 8 and getattr(self, '_prof_n', None) != len(self.lab_frames):
             # an uneven body: its width along the length is measured on the drawn bodies (as the
             # command-line tracker does), once per set of labels
@@ -2114,9 +2180,9 @@ class MainWindow(QtWidgets.QMainWindow):
                                 'Run a fresh validation round for an independent score.')
 
     def retrack_here(self):
-        if self.head_click is None:
-            QtWidgets.QMessageBox.information(self, APP_NAME, 'Click "Set head" and click the '
-                                                              'head in this frame first.')
+        if self.cur not in self.lab_frames:
+            QtWidgets.QMessageBox.information(
+                self, APP_NAME, 'Draw the body on this frame first ("Draw the body here"), then press this again.')
             return
         self.tr.clear_from(self.cur)
         self.start_tracking(force_init=True)
@@ -2674,8 +2740,8 @@ class MainWindow(QtWidgets.QMainWindow):
         have = np.isfinite(self.tr.CL[:, 0, 0])
         if not have.any():
             QtWidgets.QMessageBox.information(
-                self, APP_NAME, 'Set the head first: go to a frame where both ends are visible, press '
-                '"Set head" and click the head. Colab starts tracking from that frame.')
+                self, APP_NAME, 'Draw the body first: press "Draw the body here", draw the worm from the head '
+                'to the tail and press Enter. Colab starts tracking from that frame.')
             return
         folder = QtWidgets.QFileDialog.getExistingDirectory(
             self, 'Where to put the folder "Wriggle_Colab" (your Google Drive folder, or any folder you then upload)')
@@ -2701,7 +2767,7 @@ class MainWindow(QtWidgets.QMainWindow):
             todo = ('The video is already tracked, so Colab re-tracks it on all cores (about half an hour).'
                     if tracked else
                     'The video is not tracked yet, so Colab tracks it frame by frame from the frame where '
-                    'you set the head (roughly 3 frames per second).')
+                    'you drew the body (roughly 3 frames per second).')
             QtWidgets.QMessageBox.information(
                 self, APP_NAME, f'Written to {dest}:\n\n{report}\n\n'
                 '1. Put the folder Wriggle_Colab into your Google Drive (skip this if it is already there).\n'

@@ -140,6 +140,19 @@ class WormModel:
         ys, xs = np.nonzero(mask[::self.stride, ::self.stride])
         P = np.c_[xs * self.stride, ys * self.stride].astype(float)
         self._S, self._gx, self._gy, self._P = S, gx, gy, P
+        self._Pfit = P
+        if COIL_COVER and self.coiled and self._net is not None and len(P):
+            # In a tight coil the gaps between the turns are dark enough to count as outline,
+            # so the outline is one solid blob. A thin line that had to cover all of it would
+            # have to wind extra loops into the gaps. Only the outline near the network's body
+            # trace is then to be covered: that is where the body is.
+            tr = (self._net['mid'] > 0.3).astype(np.uint8)
+            if tr.shape == mask.shape and tr.any():
+                dtr = cv2.distanceTransform(1 - tr, cv2.DIST_L2, 3)
+                xi, yi = P[:, 0].astype(int), P[:, 1].astype(int)
+                near = dtr[yi, xi] <= 1.3 * self.R
+                if near.mean() > 0.4:
+                    self._Pfit = P[near]
         self._S3 = np.stack([S, gx, gy])
         self._mask = mask
 
@@ -171,7 +184,7 @@ class WormModel:
         g[:, 1] += gs * sgy
 
         # coverage term
-        P = self._P
+        P = self._Pfit
         D = _dist(P, X)
         D += 1e-9
         Dr = D - self.r[None]
@@ -437,6 +450,9 @@ def score(model, X):
     e = model.energy(X.ravel(), None)[0]
     model.w['temp'], model.w['len'], model.w['bend'], model._tips = saved
     return e
+
+
+COIL_COVER = True   # WormModel.prepare: in a coil, cover only the outline near the network's trace
 
 
 def path_length(X):

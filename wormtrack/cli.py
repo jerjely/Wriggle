@@ -75,6 +75,9 @@ def use_checked(tr, extra):
     """Before tracking: what the bodies drawn by hand say about this worm. The line is laid
     along them where tracking reaches their frames (Tracker.set_anchors, done on loading), and
     if the body is clearly thicker in one part than elsewhere its width is measured on them."""
+    note = tr.apply_size(list(tr.anchors.items())) if tr.anchors else ''
+    if note:
+        print(note, flush=True)
     had = tr.rprof is not None
     used = tr.learn_profile(extra)
     if tr.anchors:
@@ -86,11 +89,11 @@ def use_checked(tr, extra):
         r = tr.rprof
         print(f'uneven body (thickest part {r.max() / tr.R:.1f} x the usual half-width): '
               + ('its measured width is used' if not had else 'its width was measured again'), flush=True)
-    return tr.rprof
+    return (tr.R, tr.L0, tr.wmax0, tr.rprof)
 
 
 def _chunk(args):
-    project, video, nets, a, b, k, rprof = args
+    project, video, nets, a, b, k, size = args
     try:                                   # one thread per worker: the workers are the parallelism.
         import cv2                         # Otherwise every worker starts a thread per core and
         cv2.setNumThreads(1)               # they get in each other's way.
@@ -99,6 +102,13 @@ def _chunk(args):
     except Exception:
         pass
     tr, _ = _load(project, video, nets, threads=1)
+    R, L0, wmax0, rprof = size              # as measured once in the main process (use_checked)
+    if (R, L0) != (tr.R, tr.L0):
+        tr.R, tr.L0, tr.wmax0 = R, L0, wmax0
+        tr.model = tr.pat = None
+        tr._ensure_model()
+        if tr.nh is not None:
+            tr.model.set_net(None)
     tr.rprof = rprof
     tr.model.set_profile(rprof)
     if tr.pat is not None:
@@ -132,8 +142,8 @@ def track_parallel(project, video, nets, start, stop, jobs, out, piece=900):
                          '(track once without --jobs first)')
     npieces = max(jobs, int(np.ceil((stop - start) / piece)))
     edges = np.linspace(start, stop, npieces + 1).astype(int)
-    rprof = use_checked(tr, extra)
-    tasks = [(project, video, nets, int(a), int(min(b + OVERLAP, stop)), k, rprof)
+    size = use_checked(tr, extra)
+    tasks = [(project, video, nets, int(a), int(min(b + OVERLAP, stop)), k, size)
              for k, (a, b) in enumerate(zip(edges[:-1], edges[1:]))]
     part = out + '.partial.pkl'
     import hashlib
@@ -270,7 +280,7 @@ def main():
         have = np.isfinite(tr.CL[:, 0, 0])
         if not have[a.start:stop].any():
             raise SystemExit('this project has no fit to start from: open the video in Wriggle, press '
-                             '"Set head" on a frame where both ends are visible, save, and run this again')
+                             '"Draw the body here" on a frame, save, and run this again')
         first = a.start + int(np.argmax(have[a.start:stop]))
         if src == out or a.resume:                           # carry on after the last tracked frame
             run = np.flatnonzero(~have[first:stop])

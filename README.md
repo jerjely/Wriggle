@@ -79,8 +79,13 @@ macOS: the first time, right-click `start.command` → Open. For an NVIDIA card,
 2. **Check detection.** The white outline should hug the body. Adjust the threshold if not.
 3. **Calibrate (optional).** Tick "Show detected dish rim" and enter the real diameter
    of the dashed circle, or type px/mm directly. Without calibration, units are px.
-4. **Set the head.** Go to a frame where both ends are visible, click "Set head",
-   click the head. Then "Track from current frame". About 6–8 frames/s at 2592×1944;
+4. **Draw the body.** On any frame (coiled is fine), press "Draw the body here", draw the
+   worm from the HEAD to the TAIL (drag, or click points) and press Enter. The drawn line is
+   the start of the track, and the body's width and length are measured from it. Then "Track
+   from current frame". The width is measured where the body lies free: if the worm is coiled
+   in the frame you drew, also draw the body on one frame where part of it lies free (the head
+   or tail sticking out is enough). Every drawn body also counts as a label, and the line is
+   laid along it when tracking reaches that frame. About 6–8 frames/s at 2592×1944;
    the project autosaves next to the video (`*_wormtrack.npz`).
 5. **Review.** Scrub with the slider, the plots (drag the blue line) or ←/→ (Shift = 10 frames);
    Space plays. Red = head, green = tail.
@@ -90,8 +95,8 @@ macOS: the first time, right-click `start.command` → Open. For an NVIDIA card,
      "Fix head/tail from my clicks and labels": every hand-checked frame is used to put the
      labels right in between. Afterwards run a fresh validation round, because the clicks
      that were used for the fix no longer count as an independent test.
-   - Fit lost the body → go to a frame where both ends are visible → "Set head",
-     click the head → "Re-track from this frame".
+   - Fit lost the body → go to a frame where it is lost → "Draw the body here" → "Re-track
+     from this frame".
 7. **Seen tips.** A tip counts as seen when it is a free tip of the silhouette
    (background ahead of it, no unexplained body beside it) or, with a network loaded,
    when the network finds a tip there. Otherwise the model simply stopped there, so its
@@ -161,12 +166,12 @@ command-line tracker (and so Colab) measures this by itself and stores it in the
 
 Tracking with a network is slow without a graphics card (1–2 frames per second), and training needs one. Both run on Google Colab:
 
-1. In Wriggle, open the video, set the head on one frame and save. The video does not have to be tracked.
+1. In Wriggle, open the video, draw the body on one frame and save. The video does not have to be tracked.
 2. Press **Export for Google Colab…** (group 3). It writes a folder `Wriggle_Colab` with the project, the video, the network in use, the notebook and, if the project is tracked and has hand labels, the training pack.
 3. Put that folder into Google Drive, open `Wriggle_Colab.ipynb` from it in Colab with a GPU runtime and run the cells. Part 2 trains (skip it without a pack), part 3 tracks.
 4. The results appear in the Drive folder `Wriggle`: the tracked project and, after training, the network. Put the project next to the video and open it in Wriggle.
 
-A new project is tracked frame by frame from the frame where the head was set, at roughly 3 frames per second. A project that is already tracked is tracked again in pieces on all cores, about ten times faster. During training each epoch prints how often head and tail are found on the held-out frames, and only a network that beats the one it started from is saved.
+A new project is tracked frame by frame from the frame where the body was drawn, at roughly 3 frames per second. A project that is already tracked is tracked again in pieces on all cores, about ten times faster. During training each epoch prints how often head and tail are found on the held-out frames, and only a network that beats the one it started from is saved.
 
 ### Training on your own computer
 
