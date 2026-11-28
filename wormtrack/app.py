@@ -69,6 +69,21 @@ class LabelMouse(QtCore.QObject):
 
     def eventFilter(self, obj, ev):
         w = self.win
+        if w.validating and not w.labelling:
+            # validation: Space held pans the view (it used to start the video); clicks are
+            # left to the window, which ignores them while Space is held
+            t = ev.type()
+            if t in (QtCore.QEvent.KeyPress, QtCore.QEvent.KeyRelease) and ev.key() == QtCore.Qt.Key_Space:
+                if QtWidgets.QApplication.activeWindow() is not w:
+                    return False
+                if not ev.isAutoRepeat():
+                    self.space = t == QtCore.QEvent.KeyPress
+                    vp = w.glw.viewport()
+                    vp.setCursor(QtCore.Qt.OpenHandCursor) if self.space else vp.unsetCursor()
+                return True
+            if t == QtCore.QEvent.ShortcutOverride and ev.key() == QtCore.Qt.Key_Space:
+                return False
+            return False
         if not w.labelling:
             if self.space:
                 self.space = False
@@ -702,6 +717,19 @@ class MainWindow(QtWidgets.QMainWindow):
                                'The drawing is also kept as a label (training data). '
                                'Drawing on a few more frames makes the body size surer.')
         self.b_head.clicked.connect(self.start_drawing)
+        self.b_draw_undo = QtWidgets.QPushButton('↶ Undo (Backspace)')
+        self.b_draw_undo.clicked.connect(lambda: self._lab_undo())
+        self.b_draw_done = QtWidgets.QPushButton('✓ Done (Enter)')
+        self.b_draw_done.clicked.connect(lambda: self._lab_done())
+        self.b_draw_cancel = QtWidgets.QPushButton('Cancel (S)')
+        self.b_draw_cancel.clicked.connect(lambda: self._lab_skip())
+        self.draw_row = QtWidgets.QWidget()
+        dr = QtWidgets.QHBoxLayout(self.draw_row)
+        dr.setContentsMargins(0, 0, 0, 0)
+        for b in (self.b_draw_undo, self.b_draw_done, self.b_draw_cancel):
+            b.setFocusPolicy(QtCore.Qt.NoFocus)     # Enter / Space must not press a focused button
+            dr.addWidget(b)
+        self.draw_row.setVisible(False)
         self._lab_start = False
         self._start_pending = None
         self.spin_stop = QtWidgets.QSpinBox()
@@ -739,8 +767,25 @@ class MainWindow(QtWidgets.QMainWindow):
                                 'network, the notebook and, if the video is tracked and you labelled frames, the training pack.\n'
                                 'Draw the body on one frame first; the video does not have to be tracked.')
         self.b_colab.clicked.connect(self.export_colab)
-        gl.addWidget(self.b_head, 0, 0, 1, 2)
-        gl.addWidget(self.spin_stop, 1, 0, 1, 2)
+        head_box = QtWidgets.QWidget()
+        hb = QtWidgets.QVBoxLayout(head_box)
+        hb.setContentsMargins(0, 0, 0, 0)
+        hb.addWidget(self.b_head)
+        hb.addWidget(self.draw_row)
+        gl.addWidget(head_box, 0, 0, 1, 2)
+        self.b_stop_here = QtWidgets.QPushButton('⇥ Stop at this frame')
+        self.b_stop_here.setToolTip('Scrub to the frame where tracking should stop and press this: '
+                                    'it becomes the "until frame". Then go back to where tracking should start '
+                                    '(or draw the body there) and press Track.')
+        self.b_stop_here.clicked.connect(self._stop_here)
+        self.b_stop_end = QtWidgets.QPushButton('to the end')
+        self.b_stop_end.setToolTip('Track to the last frame of the video.')
+        self.b_stop_end.clicked.connect(lambda: self.tr is not None and self.spin_stop.setValue(self.tr.nfr - 1))
+        stop_row = QtWidgets.QHBoxLayout()
+        stop_row.addWidget(self.spin_stop, 3)
+        stop_row.addWidget(self.b_stop_here, 3)
+        stop_row.addWidget(self.b_stop_end, 2)
+        gl.addLayout(stop_row, 1, 0, 1, 2)
         gl.addWidget(self.b_split, 9, 0, 1, 2)
         gl.addWidget(self.b_track, 2, 0)
         gl.addWidget(self.b_stop, 2, 1)
@@ -1452,6 +1497,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.labelling:
             return                      # handled by LabelMouse
         if self.validating:
+            if self._lab_filter.space:
+                return                      # Space held: the view is being moved, not clicked
             if ev.button() == QtCore.Qt.LeftButton:
                 p = self.vb.mapSceneToView(ev.scenePos())
                 self._val_click((p.x() * SCALE, p.y() * SCALE))
@@ -1599,6 +1646,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.save_project(quiet=True) if self.project_fn else None
 
     def _val_finish(self):
+        self._view_for = None
         self.validating = False
         self.val_queue = []
         self._val_hist = []
@@ -1718,7 +1766,15 @@ class MainWindow(QtWidgets.QMainWindow):
                    self.vhead_item, self.vtail_item, self.click_item):
             it.setData([], [])               # (the "Set head" cross too: it belongs to another
         self.vb.disableAutoRange()           #  frame, and made the view zoom out to include it)
-        self.vb.setRange(rect, padding=0.02)
+        # The whole dish is shown when the next frame to check or draw comes up; scrubbing or
+        # playing from there keeps the zoom you set.
+        queue = self.val_queue if self.validating else self.lab_queue
+        if queue and i == queue[0] and getattr(self, '_view_for', None) != (self.validating, i):
+            self.vb.setRange(rect, padding=0.02)
+            self._view_for = (self.validating, i)
+        elif getattr(self, '_view_for', None) is None:
+            self.vb.setRange(rect, padding=0.02)
+            self._view_for = (self.validating, i)
         self._zoom_rect = rect
         if self.validating:
             self.info_text.setText(f'frame {i}   validation {self._val_progress()}')
@@ -1799,6 +1855,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_play.setChecked(False)
         self._lab_start = True
         self._start_pending = None
+        self._view_for = None
+        self._draw_buttons(True)
         self.lab_queue, self._lab_total, self.lab_cur = [int(self.cur)], 1, []
         self.labelling = True
         self._enh_before = self.chk_enh.isChecked()
@@ -1812,6 +1870,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setFocus()
         self.set_frame(self.cur, force=True)
 
+    def _draw_buttons(self, on):
+        """Undo / Done / Cancel right under "Draw the body here" while drawing a start."""
+        self.draw_row.setVisible(on)
+        self.b_head.setEnabled(not on)
+        if on:
+            self.b_head.setText('✎ Drawing: head first, then Enter')
+        else:
+            self.b_head.setText('✎ Draw the body here (head → tail)')
+
     def _init_from_drawing(self, f, pts):
         tr = self.tr
         tr.set_anchors(self.lab_frames, self.lab_pts)
@@ -1821,7 +1888,8 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             note = tr.init_from_line(f, pts)
         except Exception as e:
-            self.lbl_status.setText(f'The body could not be used at frame {f} ({e}).')
+            traceback.print_exc()
+            self.lbl_status.setText(f'The body could not be used at frame {f} ({type(e).__name__}: {e}).')
             return False
         self.head_click = (float(pts[0][0]) / SCALE, float(pts[0][1]) / SCALE)
         self._prof_n = None
@@ -1904,6 +1972,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self._lab_next()
 
     def _lab_finish(self):
+        self._view_for = None
+        self._draw_buttons(False)
         start, pending = self._lab_start, self._start_pending
         self._lab_start, self._start_pending = False, None
         self.labelling = False
@@ -2021,13 +2091,22 @@ class MainWindow(QtWidgets.QMainWindow):
         return np.array(self.lab_frames, int), P
 
     # ---- tracking ----------------------------------------------------------------------
+    def _stop_here(self, _=None):
+        if self.tr is None:
+            return
+        self.spin_stop.setValue(int(self.cur))
+        self.statusBar().showMessage(f'Tracking will stop at frame {self.cur}. Go to the frame to start from '
+                                     '(or draw the body there) and press Track.', 8000)
+
     def start_tracking(self, _=None, force_init=False):
         tr = self.tr
         f = self.cur
         stop = self.spin_stop.value() + 1
         if stop <= f + 1:
-            QtWidgets.QMessageBox.information(self, APP_NAME, 'The end frame must be after the '
-                                                              'current frame.')
+            QtWidgets.QMessageBox.information(
+                self, APP_NAME, f'Tracking would stop at frame {stop - 1}, which is not after this frame ({f}).\n\n'
+                'Scrub to where it should stop and press "Stop at this frame", or press "to the end"; '
+                'then come back here and press Track.')
             return
         if force_init or not np.isfinite(tr.CL[f]).all():
             if f not in self.lab_frames:
@@ -2083,6 +2162,8 @@ class MainWindow(QtWidgets.QMainWindow):
             w.blockSignals(False)
         self.lbl_time.setText(f'{i / self.tr.fps:.2f} s')
         self._draw(small, mask if self.chk_mask.isChecked() else None, X, i)
+        self._draw_label(i)          # a drawn body only on its own frame (it stayed on screen before)
+        self.click_item.setData([], [])
         if self.plot_timer.elapsed() > 3000:
             self.plot_timer.restart()
             self._recompute()
@@ -2848,6 +2929,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.validating and k == QtCore.Qt.Key_Backspace:
             self.val_undo()
             return
+        if self.validating and k == QtCore.Qt.Key_Space:
+            return                          # Space moves the view in validation (LabelMouse)
         if k == QtCore.Qt.Key_Right:
             self.set_frame(self.cur + (10 if ev.modifiers() & QtCore.Qt.ShiftModifier else 1))
         elif k == QtCore.Qt.Key_Left:

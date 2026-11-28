@@ -428,6 +428,9 @@ class Tracker:
             D[np.abs(arc[:, None] - arc[None]) < np.maximum(4 * d[:, None], 12)] = np.inf
             c = D.min(1)                          # distance to the nearest other part of the body
             keep = (arc > 8) & (arc < arc[-1] - 8)   # not the tapering tips
+            keep &= d >= 1.0                         # only where the line lies on the outline
+            if keep.sum() < 10:                      # (a line drawn where the outline is missing,
+                continue                             #  e.g. in the wall ring, tells nothing)
             d, c = d[keep], c[keep]
             fr = c > 2.5 * d
             free.append(d[fr])
@@ -444,6 +447,8 @@ class Tracker:
         else:                                     # coiled in every drawn frame
             R = float(np.median(local))
             W = 2.0 * R
+        if not R >= 1.0:
+            return None
         return R, float(np.median(Ls)), W
 
     def apply_size(self, lines):
@@ -459,7 +464,7 @@ class Tracker:
         if est is None:
             return ''
         R, L, W = est
-        if self.R is not None and self.L0:
+        if self.R and self.L0:
             if 0.75 <= L / self.L0 <= 1.33 and 0.67 <= R / self.R <= 1.5:
                 return ''
             note = (f'body size taken from your drawn bodies: half-width {self.R:.1f} -> {R:.1f} px, '
@@ -490,7 +495,12 @@ class Tracker:
         m = self.mask(g, X)
         if m.sum() == 0:
             raise RuntimeError('no worm found under the drawn line (check the threshold)')
-        if self.wall is not None:
+        cleaned = (self.static is not None and self.static0 is not None
+                   and not np.array_equal(self.static, self.static0))
+        if self.wall is not None and not cleaned:
+            # the first start only: once the dark things that are not the worm are known, they
+            # stay (worked out again on a frame where the worm lies in the wall ring, the ring
+            # would count as worm)
             self.clean_static(m)
             _, g = self.read(i)
             m = self.mask(g, X)
@@ -662,6 +672,40 @@ class Tracker:
         d2 = ((xs[:, None] - Z[None, :, 0]) ** 2 + (ys[:, None] - Z[None, :, 1]) ** 2).min(1)
         return float((d2 <= (0.6 * self.R) ** 2).mean())
 
+    def _drop_static_tips(self, net):
+        """Something dark and fixed in the dish (a bar or speck in the wall ring) can look like a
+        worm's tip to the network. Once the worm touches it, the line's end gets pulled onto it
+        and stays there, folded back from the real end. Such a tip does not move: a tip lying on
+        dark ground that is there all through the video (the static map) and has been found at
+        the same place (within 2 px) in at least 80 % of the last 15-30 frames is left out.
+        A real tip that lies still that long on such ground loses only the network's pull."""
+        if net is None:
+            return net
+        tips = net['tips']
+        hist = getattr(self, '_tip_hist', None)
+        if hist is None:
+            return net
+        hist.append(tips[:, :2].copy() if len(tips) else np.zeros((0, 2)))
+        if len(hist) < 15 or not len(tips):
+            return net
+        st = self.static if self.static is not None else self.static0
+        if st is None:
+            return net
+        keep = np.ones(len(tips), bool)
+        for k, t in enumerate(tips):
+            xi = int(np.clip(round(t[0]), 0, st.shape[1] - 1))
+            yi = int(np.clip(round(t[1]), 0, st.shape[0] - 1))
+            if st[yi, xi] <= 0.4 * self.thr:
+                continue
+            seen = sum(1 for h in list(hist)[:-1] if len(h) and np.min(np.linalg.norm(h - t[:2], axis=1)) <= 2.0)
+            if seen >= 0.8 * (len(hist) - 1):
+                keep[k] = False
+        if keep.all():
+            return net
+        net = dict(net)
+        net['tips'] = tips[keep]
+        return net
+
     def _follow_net(self, m, net, X, q):
         """A coiled worm: the outline is one blob and says little about how the body runs in
         it, but the network draws the body through the coil. When the fitted line leaves a
@@ -750,6 +794,7 @@ class Tracker:
         Xprev = Xpp = self.CL[start].astype(float) / SCALE
         recent_s = deque(maxlen=15)       # recent pattern scores
         rr_wait = rr_fail = 0
+        self._tip_hist = deque(maxlen=30)   # the network's tips in the last frames (_drop_static_tips)
         last_fix = -10 ** 9
         recent_m = deque(maxlen=90)       # recent (frame, margin)
         recent_v = deque(maxlen=60)       # recent (frame, network vote on the labels)
@@ -774,7 +819,7 @@ class Tracker:
                 self.Q[i] = 0
                 continue
             A = self._absorb(g)
-            net = self._net(m)
+            net = self._drop_static_tips(self._net(m))
             self.model.set_net(net)
             # coiled or folded: the outline is clearly shorter than the body the network traces
             # in it, or somewhere clearly wider than one body

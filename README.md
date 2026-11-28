@@ -85,7 +85,10 @@ macOS: the first time, right-click `start.command` → Open. For an NVIDIA card,
    from current frame". The width is measured where the body lies free: if the worm is coiled
    in the frame you drew, also draw the body on one frame where part of it lies free (the head
    or tail sticking out is enough). Every drawn body also counts as a label, and the line is
-   laid along it when tracking reaches that frame. About 6–8 frames/s at 2592×1944;
+   laid along it when tracking reaches that frame.
+   To track only part of the video, scrub to where tracking should stop, press "Stop at this
+   frame", go back and press Track ("to the end" undoes it). Where the line has gone wrong, go
+   to that frame, draw the body, and press "Re-track from this frame". About 6–8 frames/s at 2592×1944;
    the project autosaves next to the video (`*_wormtrack.npz`).
 5. **Review.** Scrub with the slider, the plots (drag the blue line) or ←/→ (Shift = 10 frames);
    Space plays. Red = head, green = tail.
