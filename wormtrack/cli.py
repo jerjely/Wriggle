@@ -136,7 +136,12 @@ def track_parallel(project, video, nets, start, stop, jobs, out, piece=900):
     tasks = [(project, video, nets, int(a), int(min(b + OVERLAP, stop)), k, rprof)
              for k, (a, b) in enumerate(zip(edges[:-1], edges[1:]))]
     part = out + '.partial.pkl'
-    key = (os.path.basename(video), tuple(os.path.basename(n) for n in nets), start, stop, npieces)
+    import hashlib
+    md5 = lambda f: hashlib.md5(open(f, 'rb').read()).hexdigest()
+    # pieces of an interrupted run are only used again for exactly the same project and networks
+    # (a changed threshold, new labels or a newly trained network make them worthless)
+    key = (os.path.basename(video), tuple(os.path.basename(n) for n in nets), start, stop, npieces,
+           md5(project), tuple(md5(n) for n in nets))
     done = {}
     if os.path.exists(part):
         try:

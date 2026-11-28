@@ -7,6 +7,7 @@ fix identity swaps with "Swap head/tail from here" or re-initialise with
 """
 import os
 import sys
+import time
 import traceback
 
 import cv2
@@ -703,6 +704,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.b_track = QtWidgets.QPushButton('▶ Track from current frame')
         self.b_track.clicked.connect(self.start_tracking)
         self.b_track.setProperty('primary', True)
+        self.b_split = QtWidgets.QPushButton('⇉ Re-track on all cores…')
+        self.b_split.setToolTip(
+            'Tracks the whole video again, with the network, in pieces that run side by side on several '
+            'processor cores:\nseveral times faster than "Track from current frame". The same as Colab does.\n'
+            'Needs a video that is already tracked to the end (a rough first track is enough), because each piece '
+            'starts from the existing line.\nAt the end head and tail are set from your hand-checked frames. '
+            'The project as it was is kept as …before_retrack.npz.')
+        self.b_split.clicked.connect(self.track_split)
+        self.split_proc = None
         self.b_stop = QtWidgets.QPushButton('■ Stop')
         self.b_stop.clicked.connect(self.stop_tracking)
         self.b_stop.setEnabled(False)
@@ -726,6 +736,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.b_colab.clicked.connect(self.export_colab)
         gl.addWidget(self.b_head, 0, 0, 1, 2)
         gl.addWidget(self.spin_stop, 1, 0, 1, 2)
+        gl.addWidget(self.b_split, 9, 0, 1, 2)
         gl.addWidget(self.b_track, 2, 0)
         gl.addWidget(self.b_stop, 2, 1)
         gl.addWidget(self.prog, 3, 0, 1, 2)
@@ -2379,6 +2390,148 @@ class MainWindow(QtWidgets.QMainWindow):
                    fmt='%.4g')
         self.statusBar().showMessage(f'Exported {len(fr)} frames to {fn}', 6000)
 
+    # ---- tracking in pieces on several cores -------------------------------------------
+    def track_split(self, _=None, jobs=None, ask=True, piece=None):
+        import subprocess
+        if self.split_proc is not None:                        # running: the button stops it
+            r = QtWidgets.QMessageBox.question(
+                self, APP_NAME, 'Stop the tracking? Finished pieces are kept: pressing the button again '
+                'continues with the rest.') if ask else QtWidgets.QMessageBox.Yes
+            if r == QtWidgets.QMessageBox.Yes and self.split_proc is not None:
+                self._split_kill()
+            return
+        if self.tr is None or self.labelling or self.validating or (self.worker is not None and self.worker.isRunning()):
+            return
+        have = np.isfinite(self.tr.CL[:, 0, 0])
+        if not have.any() or not bool(have[int(np.argmax(have)):].all()):
+            QtWidgets.QMessageBox.information(
+                self, APP_NAME, 'This needs a video that is already tracked to the end, because every piece starts '
+                'from the existing line.\n\nTrack it once first: tick "Rough first track" for speed and press '
+                '"Track from current frame".')
+            return
+        if not self.project_fn:
+            self.save_project()
+            if not self.project_fn:
+                return
+        ncpu = os.cpu_count() or 2
+        if ask:
+            nh = self.tr.nh or getattr(self, '_nh_keep', None)
+            jobs, ok = QtWidgets.QInputDialog.getInt(
+                self, APP_NAME, 'The whole video is tracked again in pieces that run side by side.\n'
+                + ('Network: ' + self.lbl_net.text().replace('Network: ', '').split('. ')[0] if nh is not None
+                   else 'No network is loaded: the outline alone is used.')
+                + f'\nOutline threshold: {self.spin_thr.value():.2f}\n\n'
+                f'This computer has {ncpu} processor cores. How many may be used?\n'
+                '(Leave one or two free if you want to keep working on it.)', max(1, ncpu - 1), 1, ncpu)
+            if not ok:
+                return
+        jobs = int(jobs or max(1, ncpu - 1))
+        self.save_project(quiet=True)
+        proj = self.project_fn
+        nh = self.tr.nh or getattr(self, '_nh_keep', None)
+        nets = [] if nh is None else ([nh.path] if isinstance(nh.path, str) else list(nh.path))
+        self._split_out = os.path.splitext(proj)[0] + '.retracking.npz'
+        self._split_log = os.path.splitext(proj)[0] + '.retracking_log.txt'
+        open(self._split_log, 'w').close()
+        frozen = getattr(sys, 'frozen', False)
+        args = [sys.executable] + (['--tracksplit'] if frozen else ['-m', 'wormtrack', '--tracksplit']) + \
+            ['--tracklog', self._split_log, proj, self.tr.path, '--networks'] + nets + \
+            ['--jobs', str(max(2, jobs)), '--out', self._split_out] + (['--piece', str(piece)] if piece else [])
+        env = dict(os.environ)
+        kw = {}
+        if not frozen:
+            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            env['PYTHONPATH'] = root + os.pathsep + env.get('PYTHONPATH', '')
+        if sys.platform == 'win32':
+            kw['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        else:
+            kw['start_new_session'] = True         # so that Stop reaches the worker processes too
+        self._split_ask = ask
+        self._split_seen = 0
+        self._split_t0 = time.time()
+        self._split_stopped = False
+        self.split_proc = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL, **kw)
+        self._set_enabled(False)
+        self.b_split.setEnabled(True)
+        self.b_split.setText('■ Stop the tracking on all cores')
+        self.prog.setRange(0, 0)
+        self.lbl_status.setText(f'Tracking in pieces on {max(2, jobs)} cores: starting…')
+        self._split_timer = QtCore.QTimer(self)
+        self._split_timer.timeout.connect(self._split_poll)
+        self._split_timer.start(1500)
+
+    def _split_kill(self):
+        import signal, subprocess
+        p = self.split_proc
+        if p is None:
+            return
+        self._split_stopped = True
+        try:
+            if sys.platform == 'win32':
+                subprocess.run(['taskkill', '/PID', str(p.pid), '/T', '/F'], capture_output=True,
+                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            else:
+                os.killpg(p.pid, signal.SIGTERM)
+        except Exception:
+            try:
+                p.kill()
+            except Exception:
+                pass
+
+    def _split_poll(self):
+        import re
+        p = self.split_proc
+        if p is None:
+            return
+        try:
+            with open(self._split_log, encoding='utf-8', errors='replace') as f:
+                lines = [ln.strip() for ln in f.read().splitlines() if ln.strip()]
+        except OSError:
+            lines = []
+        if len(lines) > self._split_seen:
+            self._split_seen = len(lines)
+            self.lbl_status.setText('Tracking in pieces: ' + lines[-1])
+            for ln in reversed(lines):
+                m = re.search(r'\((\d+)/(\d+) done', ln)
+                if m:
+                    self.prog.setRange(0, int(m.group(2)))
+                    self.prog.setValue(int(m.group(1)))
+                    break
+        code = p.poll()
+        if code is None:
+            return
+        self._split_timer.stop()
+        self.split_proc = None
+        self._set_enabled(True)
+        self.b_split.setText('⇉ Re-track on all cores…')
+        self.prog.setRange(0, 1)
+        self.prog.setValue(0)
+        self._split_code = code
+        tail = '\n'.join(lines[-8:])
+        if code != 0 or not os.path.exists(self._split_out):
+            self.lbl_status.setText('Tracking in pieces stopped.' if self._split_stopped else 'Tracking in pieces failed.')
+            if self._split_ask and not self._split_stopped:
+                QtWidgets.QMessageBox.warning(self, APP_NAME, 'Tracking in pieces did not finish.\n\n'
+                                              f'Last lines of {self._split_log}:\n{tail}')
+            return
+        import shutil
+        proj = self.project_fn
+        shutil.copy2(proj, os.path.splitext(proj)[0] + '.before_retrack.npz')
+        os.replace(self._split_out, proj)
+        cur = self.cur
+        self._load_project_file(proj, self.tr.path)
+        self.set_frame(cur, force=True)
+        mins = (time.time() - self._split_t0) / 60
+        notes = [ln for ln in lines if ln.startswith(('head/tail set', 'pieces do NOT', 'network found', 'join at',
+                                                       'drawn bodies NOT', 'uneven body'))]
+        self.lbl_status.setText(f'Tracked again on several cores in {mins:.0f} min. Project saved.')
+        if self._split_ask:
+            QtWidgets.QMessageBox.information(
+                self, APP_NAME, f'The video was tracked again in {mins:.0f} min.\n\n' + '\n'.join(notes) +
+                '\n\nNext: "Steady the line over time", then a fresh validation round.\n'
+                'The project as it was before is kept as ' + os.path.basename(os.path.splitext(proj)[0] + '.before_retrack.npz') + '.')
+
     # ---- training on this computer -----------------------------------------------------
     def train_local(self, _=None, epochs=None, extra_args=(), ask=True):
         if self.train_proc is not None:                       # running: the button stops it
@@ -2643,6 +2796,14 @@ class MainWindow(QtWidgets.QMainWindow):
             super().keyPressEvent(ev)
 
     def closeEvent(self, ev):
+        if getattr(self, 'split_proc', None) is not None:
+            r = QtWidgets.QMessageBox.question(self, APP_NAME, 'The video is being tracked on several cores. Stop it and '
+                                               'close? (Finished pieces are kept.)')
+            if r != QtWidgets.QMessageBox.Yes:
+                ev.ignore()
+                return
+            self._split_timer.stop()
+            self._split_kill()
         if getattr(self, 'train_proc', None) is not None:
             r = QtWidgets.QMessageBox.question(self, APP_NAME, 'The network is being trained. Stop the training and '
                                                'close? (The best network so far is kept.)')
@@ -2670,6 +2831,25 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if '--version' in argv:
         print(f'{APP_NAME} {APP_VERSION}')
+        return 0
+    if '--tracksplit' in argv:                # used by "Re-track on all cores"
+        rest = argv[argv.index('--tracksplit') + 1:]
+        if '--tracklog' in rest:
+            k = rest.index('--tracklog')
+            log = open(rest[k + 1], 'a', buffering=1, encoding='utf-8')
+            sys.stdout = sys.stderr = log
+            rest = rest[:k] + rest[k + 2:]
+        from .cli import main as cli_main
+        sys.argv = ['wormtrack.cli'] + rest
+        try:
+            cli_main()
+        except SystemExit as e:
+            if e.code not in (None, 0):
+                print(e.code)
+                return 1
+        except BaseException:
+            traceback.print_exc()
+            return 1
         return 0
     if '--train' in argv:                     # used by "Train the network on this computer"
         rest = argv[argv.index('--train') + 1:]

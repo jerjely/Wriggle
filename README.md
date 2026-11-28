@@ -191,6 +191,10 @@ Without a GPU, tracking with the network is slower (roughly 1.5-2 frames/s on tw
 
 ## Tracking without the window, and on several cores
 
+**In the app:** "Re-track on all cores…" (group 3) tracks the whole video again in pieces that run side by side on as many processor cores as you allow, with the network that is loaded. It needs a video that is already tracked to the end (a rough first track is enough). Finished pieces are kept, so after "Stop" the button continues with the rest, unless the project or the network has changed in between. At the end head and tail are set from your hand-checked frames, the project is saved, and the project as it was is kept as `…before_retrack.npz`. This is what part 3 of the Colab notebook does; on a computer with 6–8 cores expect roughly half an hour for a 5-minute video.
+
+**From the command line:**
+
 From the source folder:
 
 ```
