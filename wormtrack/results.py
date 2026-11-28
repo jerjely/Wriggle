@@ -2,7 +2,7 @@
 import json, os
 import numpy as np
 import pyqtgraph as pg
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 from . import metrics as MX
 
 # key, label, unit kind ('len' = px or mm, 'speed' = px/s or mm/s)
@@ -223,21 +223,55 @@ class ResultsTab(QtWidgets.QWidget):
                     fh.write(','.join(f'"{v}"' for v in row) + '\n')
 
 
+def _swatch(colour, n=14):
+    pm = QtGui.QPixmap(n, n)
+    pm.fill(QtGui.QColor(colour))
+    return QtGui.QIcon(pm)
+
+
+def find_projects(dirs):
+    """(path, group) for every Wriggle project in the folders and their sub-folders. Backups and leftovers
+    from split tracking are skipped. The group is the name of the chosen folder."""
+    out, seen = [], set()
+    for d in dirs:
+        d = os.path.abspath(d)
+        grp = os.path.basename(d.rstrip(os.sep))
+        for root, subs, files in os.walk(d):
+            subs[:] = sorted(x for x in subs if not x.startswith('.') and not x.endswith('_parts'))
+            for f in sorted(files):
+                if not f.endswith('_wormtrack.npz') or f.startswith('.'):
+                    continue
+                fn = os.path.join(root, f)
+                if fn not in seen:
+                    seen.add(fn)
+                    out.append((fn, grp))
+    return out
+
+
 # ------------------------------------------------------------------------------------------
+# colour-blind-safe defaults (Okabe-Ito, then a few more)
+GROUP_COLOURS = ['#0072B2', '#E69F00', '#009E73', '#CC79A7', '#D55E00', '#56B4E9', '#F0E442', '#000000',
+                 '#999999', '#882255', '#44AA99', '#117733']
+
+
 class CompareTab(QtWidgets.QWidget):
     def __init__(self, win):
         super().__init__()
         self.win = win
         self.recs = []
+        self.gorder = []      # group names in the order chosen by the user
+        self.gcolour = {}     # group name -> '#rrggbb'
         self._busy = False
         lay = QtWidgets.QVBoxLayout(self)
-        info = QtWidgets.QLabel('Add tracked recordings (their project files). Each one is summarised with the analysis '
+        info = QtWidgets.QLabel('Add tracked recordings (their project files), or whole folders: with "Add folders…" '
+                                'you can pick several at once and each folder name becomes the group. Each one is summarised with the analysis '
                                 'range, exclusion setting and calibration saved in its project. Type a group name '
                                 '(for example control / treated) in the Group column to compare groups.')
         info.setWordWrap(True)
         lay.addWidget(info)
         row = QtWidgets.QHBoxLayout()
-        for text, fn in (('Add recordings…', self.add_files), ('Add the open recording', self.add_current),
+        for text, fn in (('Add recordings…', self.add_files), ('Add folders…', self.add_folders),
+                         ('Add the open recording', self.add_current),
                          ('Remove selected', self.remove_selected), ('Save list…', self.save_list),
                          ('Load list…', self.load_list), ('Export table (CSV)…', self.export_csv)):
             b = QtWidgets.QPushButton(text)
@@ -266,6 +300,25 @@ class CompareTab(QtWidgets.QWidget):
         self.stats.setWordWrap(True)
         self.stats.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
         left.addWidget(self.stats)
+        left.addSpacing(8)
+        left.addWidget(QtWidgets.QLabel('Groups (drag or ▲▼ to reorder, double-click for colour)'))
+        self.glist = QtWidgets.QListWidget()
+        self.glist.setDragDropMode(QtWidgets.QAbstractItemView.InternalMove)
+        self.glist.setDefaultDropAction(QtCore.Qt.MoveAction)
+        self.glist.setMaximumHeight(150)
+        self.glist.model().rowsMoved.connect(lambda *a: QtCore.QTimer.singleShot(0, self._order_from_list))
+        self.glist.itemDoubleClicked.connect(lambda it: self._pick_colour(it.data(QtCore.Qt.UserRole)))
+        left.addWidget(self.glist)
+        grow = QtWidgets.QHBoxLayout()
+        for text, fn in (('▲', lambda: self._move_group(-1)), ('▼', lambda: self._move_group(1)),
+                         ('Colour…', lambda: self._pick_colour()), ('Default colours', self._reset_colours)):
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(fn)
+            if len(text) == 1:
+                b.setFixedWidth(36)
+            grow.addWidget(b)
+        grow.addStretch(1)
+        left.addLayout(grow)
         left.addStretch(1)
         lw = QtWidgets.QWidget()
         lw.setLayout(left)
@@ -282,11 +335,80 @@ class CompareTab(QtWidgets.QWidget):
         lay.addWidget(split, 1)
         self._fill()
 
+    # ---- groups ----------------------------------------------------------------------------
+    @staticmethod
+    def _g(r):
+        return r['group'] or '(no group)'
+
+    def _groups(self):
+        """Groups present, in the user's order; new groups go to the end and get the next free colour."""
+        present = []
+        for r in self.recs:
+            if self._g(r) not in present:
+                present.append(self._g(r))
+        for g in present:
+            if g not in self.gorder:
+                self.gorder.append(g)
+            if g not in self.gcolour:
+                used = set(self.gcolour.values())
+                free = [c for c in GROUP_COLOURS if c not in used]
+                self.gcolour[g] = free[0] if free else pg.intColor(len(self.gcolour), 12).name()
+        return [g for g in self.gorder if g in present]
+
+    def _fill_groups(self, groups):
+        self.glist.blockSignals(True)
+        cur = self.glist.currentItem().data(QtCore.Qt.UserRole) if self.glist.currentItem() else None
+        self.glist.clear()
+        for g in groups:
+            n = sum(self._g(r) == g for r in self.recs)
+            it = QtWidgets.QListWidgetItem(_swatch(self.gcolour[g]), f'{g}  (n = {n})')
+            it.setData(QtCore.Qt.UserRole, g)
+            self.glist.addItem(it)
+            if g == cur:
+                self.glist.setCurrentItem(it)
+        self.glist.blockSignals(False)
+
+    def _order_from_list(self):
+        names = [self.glist.item(i).data(QtCore.Qt.UserRole) for i in range(self.glist.count())]
+        self.gorder = names + [g for g in self.gorder if g not in names]
+        self._fill()
+
+    def _move_group(self, d):
+        it = self.glist.currentItem()
+        if it is None:
+            return
+        groups = self._groups()
+        g = it.data(QtCore.Qt.UserRole)
+        i = groups.index(g)
+        j = i + d
+        if 0 <= j < len(groups):
+            groups[i], groups[j] = groups[j], groups[i]
+            self.gorder = groups + [x for x in self.gorder if x not in groups]
+            self._fill()
+
+    def _pick_colour(self, g=None):
+        if g is None:
+            it = self.glist.currentItem()
+            if it is None:
+                QtWidgets.QMessageBox.information(self, 'Wriggle', 'Click a group in the list first.')
+                return
+            g = it.data(QtCore.Qt.UserRole)
+        c = QtWidgets.QColorDialog.getColor(QtGui.QColor(self.gcolour.get(g, '#0072B2')), self, f'Colour for {g}')
+        if c.isValid():
+            self.gcolour[g] = c.name()
+            self._fill()
+
+    def _reset_colours(self):
+        self.gcolour = {}
+        self._fill()
+
     # ---- list management -----------------------------------------------------------------
-    def _add(self, fn, name=None, group=''):
+    def _add(self, fn, name=None, group='', quiet=False):
         try:
             r = load_light(fn)
         except Exception as e:
+            if quiet:
+                return f'{os.path.basename(fn)}: {e}'
             QtWidgets.QMessageBox.warning(self, 'Wriggle', f'Could not read {os.path.basename(fn)}:\n{e}')
             return
         r['name'], r['group'] = name or r['name'], group
@@ -297,6 +419,52 @@ class CompareTab(QtWidgets.QWidget):
         for fn in fns:
             self._add(fn)
         self._fill()
+
+    def add_folders(self):
+        """Pick several folders at once (Ctrl/Cmd- or Shift-click). Every *_wormtrack.npz inside, also in
+        sub-folders, is added; the folder name becomes its group unless the recording already has one."""
+        dlg = QtWidgets.QFileDialog(self, 'Add folders (Ctrl/Cmd-click to pick several)')
+        dlg.setFileMode(QtWidgets.QFileDialog.Directory)
+        dlg.setOption(QtWidgets.QFileDialog.DontUseNativeDialog, True)   # native dialogs allow only one folder
+        dlg.setOption(QtWidgets.QFileDialog.ShowDirsOnly, True)
+        views = [v for v in dlg.findChildren(QtWidgets.QAbstractItemView) if v.objectName() in ('listView', 'treeView')]
+        for v in views:
+            v.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+        if not dlg.exec():
+            return
+        dirs = []                       # the dialog only reports one folder: read the selection from its views
+        for v in views:
+            m = v.model()
+            if not hasattr(m, 'filePath') or v.selectionModel() is None:
+                continue
+            for ix in v.selectionModel().selectedRows(0):
+                d = m.filePath(ix)
+                if os.path.isdir(d) and d not in dirs:
+                    dirs.append(d)
+        if not dirs:
+            dirs = [d for d in dlg.selectedFiles() if os.path.isdir(d)]
+        found = find_projects(dirs)
+        old = {os.path.abspath(r['path']): r for r in self.recs}
+        errs = []
+        prog = QtWidgets.QProgressDialog('Reading recordings…', 'Stop', 0, len(found), self)
+        prog.setWindowModality(QtCore.Qt.WindowModal)
+        prog.setMinimumDuration(400)
+        for k, (fn, grp) in enumerate(found):
+            prog.setValue(k)
+            QtWidgets.QApplication.processEvents()
+            if prog.wasCanceled():
+                break
+            o = old.get(os.path.abspath(fn))
+            e = self._add(fn, o['name'] if o else None, (o['group'] if o and o['group'] else grp), quiet=True)
+            if e:
+                errs.append(e)
+        prog.setValue(len(found))
+        self._fill()
+        if not found:
+            QtWidgets.QMessageBox.information(self, 'Wriggle', 'No Wriggle projects (*_wormtrack.npz) in the chosen folders.')
+        elif errs:
+            QtWidgets.QMessageBox.warning(self, 'Wriggle', f'{len(found) - len(errs)} of {len(found)} added. Could not read:\n'
+                                          + '\n'.join(errs[:15]) + ('\n…' if len(errs) > 15 else ''))
 
     def add_current(self):
         w = self.win
@@ -317,7 +485,9 @@ class CompareTab(QtWidgets.QWidget):
     def save_list(self):
         fn, _ = QtWidgets.QFileDialog.getSaveFileName(self, 'Save list', 'comparison.json', 'Comparison (*.json)')
         if fn:
-            json.dump([dict(path=r['path'], name=r['name'], group=r['group']) for r in self.recs],
+            groups = self._groups()
+            json.dump(dict(recordings=[dict(path=r['path'], name=r['name'], group=r['group']) for r in self.recs],
+                           groups=[dict(name=g, colour=self.gcolour[g]) for g in groups]),
                       open(fn, 'w', encoding='utf-8'), indent=1)
 
     def load_list(self, _=None, fn=None):
@@ -326,7 +496,13 @@ class CompareTab(QtWidgets.QWidget):
         if not fn:
             return
         missing = []
-        for e in json.load(open(fn, encoding='utf-8')):
+        D = json.load(open(fn, encoding='utf-8'))
+        if isinstance(D, dict):            # lists saved before 0.10.3 are a plain list of recordings
+            gs = [g['name'] for g in D.get('groups', [])]
+            self.gorder = gs + [g for g in self.gorder if g not in gs]
+            self.gcolour.update({g['name']: g['colour'] for g in D.get('groups', []) if g.get('colour')})
+            D = D.get('recordings', [])
+        for e in D:
             if os.path.exists(e['path']):
                 self._add(e['path'], e.get('name'), e.get('group', ''))
             else:
@@ -342,12 +518,17 @@ class CompareTab(QtWidgets.QWidget):
 
     def _fill(self):
         self._busy = True
+        groups = self._groups()
+        self.recs.sort(key=lambda r: groups.index(self._g(r)))     # rows of one group together, in group order
+        self._fill_groups(groups)
         u = self._unit()
         self.table.setHorizontalHeaderLabels(['Recording', 'Group'] + [f'{l}\n({unit_of(k, u)})' for _, l, k in KEYS])
         self.table.setRowCount(len(self.recs))
         for r, rec in enumerate(self.recs):
             self.table.setItem(r, 0, QtWidgets.QTableWidgetItem(rec['name']))
-            self.table.setItem(r, 1, QtWidgets.QTableWidgetItem(rec['group']))
+            gi = QtWidgets.QTableWidgetItem(rec['group'])
+            gi.setIcon(_swatch(self.gcolour[self._g(rec)]))
+            self.table.setItem(r, 1, gi)
             for c, (k, _, _) in enumerate(KEYS):
                 it = QtWidgets.QTableWidgetItem(_fmt(rec['vals'][k]))
                 it.setFlags(it.flags() & ~QtCore.Qt.ItemIsEditable)
@@ -365,6 +546,8 @@ class CompareTab(QtWidgets.QWidget):
             self.recs[it.row()]['name'] = it.text()
         elif it.column() == 1:
             self.recs[it.row()]['group'] = it.text().strip()
+            QtCore.QTimer.singleShot(0, self._fill)    # re-sort the rows and the group list
+            return
         self.replot()
 
     def replot(self):
@@ -376,30 +559,26 @@ class CompareTab(QtWidgets.QWidget):
         if not self.recs:
             self.stats.setText('No recordings yet.')
             return
-        groups = []
-        for r in self.recs:
-            g = r['group'] or '(no group)'
-            if g not in groups:
-                groups.append(g)
+        groups = self._groups()
         txt = []
         if u == 'mixed' and kind in ('len', 'speed'):
             txt.append('<b>Some recordings are calibrated in mm and others are not: lengths and speeds are not comparable.</b>')
         rng = np.random.default_rng(0)
         data = []
         for gi, g in enumerate(groups):
-            recs = [r for r in self.recs if (r['group'] or '(no group)') == g]
+            recs = [r for r in self.recs if self._g(r) == g]
             v = np.array([r['vals'][key] for r in recs], float)
             ok = np.isfinite(v)
             data.append(v[ok])
             x = gi + rng.uniform(-0.12, 0.12, len(v))
-            self.plot.plot(x[ok], v[ok], pen=None, symbol='o', symbolSize=9, symbolBrush=pg.intColor(gi, max(len(groups), 3)),
+            self.plot.plot(x[ok], v[ok], pen=None, symbol='o', symbolSize=9, symbolBrush=pg.mkBrush(self.gcolour[g]),
                            symbolPen=pg.mkPen('k', width=0.5))
             if ok.any():
                 m, sd = float(np.mean(v[ok])), float(np.std(v[ok], ddof=1)) if ok.sum() > 1 else 0.0
                 self.plot.plot([gi - 0.25, gi + 0.25], [m, m], pen=pg.mkPen('k', width=2))
                 if sd:
                     self.plot.addItem(pg.ErrorBarItem(x=np.array([gi]), y=np.array([m]), height=2 * sd, beam=0.15, pen=pg.mkPen('k')))
-                txt.append(f'{g}: n = {int(ok.sum())}, mean {_fmt(m)}' + (f' ± {_fmt(sd)} (SD)' if ok.sum() > 1 else ''))
+                txt.append(f'<span style="color:{self.gcolour[g]}">■</span> {g}: n = {int(ok.sum())}, mean {_fmt(m)}' + (f' ± {_fmt(sd)} (SD)' if ok.sum() > 1 else ''))
         self.plot.getAxis('bottom').setTicks([[(i, g) for i, g in enumerate(groups)]])
         self.plot.setXRange(-0.6, len(groups) - 0.4, padding=0)
         big = [d for d in data if len(d) >= 3]

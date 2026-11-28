@@ -115,6 +115,13 @@ macOS: the first time, right-click `start.command` → Open. For an NVIDIA card,
    go to its last frame and press it again. The stretch turns grey on the plots and is left
    out of the table, the Results and Compare tabs and the CSV. "Put back the stretch here"
    undoes it. The track itself is not changed, and the stretches are saved in the project.
+10. **Compare recordings.** In the Compare tab, "Add folders…" lets you pick several folders
+    at once (Ctrl/Cmd- or Shift-click them). Every `*_wormtrack.npz` inside, also in sub-folders,
+    is added, and the folder name becomes its group (e.g. pick `control` and `treated`).
+    Groups you already typed are kept. "Add recordings…" adds single project files.
+    Rows of the same group stay together. In the Groups list under the plot, drag a group (or
+    use ▲▼) to change the order of the table, the plot and the CSV; double-click it (or
+    "Colour…") to change its colour. "Save list…" keeps the order and the colours.
 
 ## Head/tail check and validation
 - **Head/tail plot.** The gut contents make a dark/light pattern along the body that stays
