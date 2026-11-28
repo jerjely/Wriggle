@@ -9,16 +9,36 @@ NAVY, NAVY_2, NAVY_3 = '#0f1a2e', '#16233b', '#22304a'
 ROSE, ROSE_DARK, MINT = '#e0527f', '#b93a66', '#8feac4'
 
 
-def logo_path(size):
-    """The worm: one smooth wriggle across the tile."""
+def logo_path(size, phase=0.4, stretch=1.0):
+    """The worm: one smooth wriggle across the tile. phase moves the wave along the body and
+    stretch makes the body a little longer or shorter (the splash animates both)."""
     p = QtGui.QPainterPath()
     n = 60
+    half = 0.33 * stretch
     for k in range(n + 1):
         t = k / n
-        x = (0.17 + 0.66 * t) * size
-        y = (0.5 + 0.21 * math.sin(2 * math.pi * 1.25 * t + 0.4) * (0.55 + 0.45 * t)) * size
+        x = (0.5 - half + 2 * half * t) * size
+        y = (0.5 + 0.21 / stretch * math.sin(2 * math.pi * 1.25 * t + phase) * (0.55 + 0.45 * t)) * size
         p.moveTo(x, y) if k == 0 else p.lineTo(x, y)
     return p
+
+
+def draw_logo(q, size, phase=0.4, stretch=1.0):
+    """Paints the logo tile with the worm at the given moment of its wriggle, at (0, 0)."""
+    q.setPen(QtCore.Qt.NoPen)
+    q.setBrush(QtGui.QColor(NAVY))
+    q.drawRoundedRect(QtCore.QRectF(0, 0, size, size), 0.22 * size, 0.22 * size)
+    path = logo_path(size, phase, stretch)
+    g = QtGui.QLinearGradient(0.15 * size, 0, 0.85 * size, 0)
+    g.setColorAt(0, QtGui.QColor(MINT))
+    g.setColorAt(1, QtGui.QColor(ROSE))
+    q.setBrush(QtCore.Qt.NoBrush)
+    q.setPen(QtGui.QPen(QtGui.QBrush(g), 0.135 * size, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
+    q.drawPath(path)
+    end = path.pointAtPercent(1.0)                    # the head: a small light dot
+    q.setPen(QtCore.Qt.NoPen)
+    q.setBrush(QtGui.QColor('#ffffff'))
+    q.drawEllipse(end + QtCore.QPointF(-0.012 * size, -0.02 * size), 0.022 * size, 0.022 * size)
 
 
 RES = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'resources')
@@ -88,12 +108,25 @@ class Splash(QtWidgets.QWidget):
         if scr is not None:
             g = scr.availableGeometry()
             self.move(g.center().x() - 260, g.center().y() - 115)
-        self._logo = logo_pixmap(130)
+        self._t0 = QtCore.QElapsedTimer()
+        self._t0.start()
+        self._timer = QtCore.QTimer(self)          # the worm in the logo wriggles while this is shown
+        self._timer.timeout.connect(self.update)
+        self._timer.start(33)
 
     def step(self, msg):
         self.msg = msg
         self.repaint()
         QtWidgets.QApplication.processEvents()
+
+    def play(self, ms):
+        """Lets the worm wriggle for a moment (the window is built in one go, during which
+        nothing can move, so the splash gets a little time of its own before and after)."""
+        t = QtCore.QElapsedTimer()
+        t.start()
+        while t.elapsed() < ms:
+            QtWidgets.QApplication.processEvents(QtCore.QEventLoop.AllEvents, 20)
+            QtCore.QThread.msleep(5)
 
     def paintEvent(self, ev):
         p = QtGui.QPainter(self)
@@ -103,7 +136,11 @@ class Splash(QtWidgets.QWidget):
         g.setColorAt(0, QtGui.QColor(NAVY_2)); g.setColorAt(1, QtGui.QColor(NAVY))
         p.setPen(QtGui.QPen(QtGui.QColor(NAVY_3), 1)); p.setBrush(g)
         p.drawRoundedRect(r, 14, 14)
-        p.drawPixmap(34, 40, self._logo)
+        s = self._t0.elapsed() / 1000.0             # the wave runs towards the head, and the body
+        p.save()                                    # stretches and shortens a little as it goes
+        p.translate(34, 40)
+        draw_logo(p, 130, phase=0.4 - 2 * math.pi * 1.1 * s, stretch=1.0 + 0.06 * math.sin(2 * math.pi * 0.55 * s))
+        p.restore()
         f = QtGui.QFont(self.font()); f.setPixelSize(40); f.setBold(True)
         p.setFont(f); p.setPen(QtGui.QColor('#ffffff'))
         p.drawText(QtCore.QRectF(190, 48, 320, 50), QtCore.Qt.AlignLeft, self.name)

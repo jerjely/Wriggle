@@ -2878,11 +2878,12 @@ def main(argv=None):
     if '--no-splash' not in argv:
         splash = theme.Splash(APP_NAME, APP_TAGLINE, f'Version {APP_VERSION}')
         splash.show()
+        splash.play(500)
         splash.step('Building the window…')
     w = MainWindow()
     w.show()
     if splash is not None:
-        QtCore.QTimer.singleShot(900, splash.close)
+        QtCore.QTimer.singleShot(1400, splash.close)
     args = [a for a in argv if not a.startswith('--')]
     if args and os.path.exists(args[0]) and args[0].endswith('.npz'):
         w._load_project_file(args[0])
