@@ -717,53 +717,56 @@ class Tracker:
         ex = self._explained(net, X)
         Lf = float(np.linalg.norm(np.diff(X, axis=0), axis=1).sum())
         Lt = 1.1 * len(net['pts'])                     # about the length of the network's trace
-        if ex >= 0.82 and Lf >= 0.85 * Lt:
-            return X, q
+        if ex >= 0.82 and 0.85 * Lt <= Lf <= 1.2 * Lt:
+            return X, q                                # (a line much longer than the trace zigzags across the coil)
         tips = net['tips']
-        if len(tips) < 2:
-            return X, q
-
-        def pick(col, end):
-            """The head (col 3) or tail (col 4) tip the route should run to: one near where
-            that end of the line already is. In a coil the network sometimes also sees a tip
-            where none is (on a turn, or where the head leaves the coil); the strongest tip
-            anywhere was then taken, and the route went round the coil once more to reach it."""
-            ok = np.flatnonzero(tips[:, col] >= 0.5)
-            if not len(ok):
-                return None
-            near = ok[np.linalg.norm(tips[ok, :2] - end, axis=1) <= 6.0 * self.R]
-            return int(near[np.argmax(tips[near, col])]) if len(near) else None
-
-        ih, it = pick(3, X[0]), pick(4, X[-1])
-        if ih is None or it is None or ih == it:
-            return X, q
         from .nethelper import trace_midline
-        # A route much longer than the body has gone round a turn of the coil twice (the tracer
-        # can step across to the next turn where the turns lie close): it is not taken. With
-        # a thin body the tracer looks a little further ahead on a second try.
+        # Where the trace starts: at each end of the line, the network's tip next to it (head
+        # or tail - in a tight spiral the inner end is often taken for a head), or the line's
+        # end itself if it lies on the trace. From there the trace is followed until the body
+        # runs out: no tip is needed at the other end, which in a spiral is often hidden in
+        # the middle. The route that accounts for most of the trace wins; of equally good ones
+        # the shortest.
         Lmax = self._max_length()
-        route = None
-        for rr in (self.R, 1.5 * self.R):
-            r_, cov = trace_midline(net['mid'], tips[ih, :2], tips[it, :2], rr)
-            if r_ is None or cov < 0.95:
-                continue
-            Lr = path_length(r_)
-            if Lmax is None or Lr <= Lmax:
-                route = r_
-                break
-        if route is None:
-            return X, q
-        if Lr < 0.9 * Lf:
-            return X, q
         ref = getattr(self, '_route_len', None)
         if ref is None:
             ref = self._route_len = deque(maxlen=40)
+        mid = net['mid']
+        starts = []
+        for e in (X[0], X[-1]):
+            s0 = None
+            if len(tips):
+                dd = np.linalg.norm(tips[:, :2] - e, axis=1)
+                k = int(np.argmin(dd))
+                if dd[k] <= 6.0 * self.R:
+                    s0 = tips[k, :2]
+            if s0 is None:
+                xi = int(np.clip(round(e[0]), 0, mid.shape[1] - 1)); yi = int(np.clip(round(e[1]), 0, mid.shape[0] - 1))
+                if mid[yi, xi] > 0.3:
+                    s0 = np.asarray(e, float)
+            if s0 is not None and not any(np.linalg.norm(s0 - z) < 2 * self.R for z in starts):
+                starts.append(np.asarray(s0, float))
+        cands = []
+        for s0 in starts:
+            r_, cov = trace_midline(mid, s0, None, 1.5 * self.R, Lexp=self.L0)
+            if r_ is not None and cov >= 0.9:
+                Lr_ = path_length(r_)
+                if Lmax is None or Lr_ <= Lmax:
+                    cands.append((cov, Lr_, r_))
+        if not cands:
+            return X, q
+        top = max(c[0] for c in cands)
+        _, Lr, route = min((c for c in cands if c[0] >= top - 0.03), key=lambda c: abs(c[1] - self.L0))
         if len(ref) >= 5 and not 0.75 * np.median(ref) <= Lr <= 1.3 * np.median(ref):
             return X, q                                # not the length this body has had so far
         ref.append(Lr)
         Xs = resample(route, self.model.n)
-        if (np.linalg.norm(Xs[0] - X[-1]) + np.linalg.norm(Xs[-1] - X[0])
-                < np.linalg.norm(Xs[0] - X[0]) + np.linalg.norm(Xs[-1] - X[-1])):
+        # which end is the head: the route end that lies closest to an end of the line keeps
+        # that end's name. (Comparing both ends together fails when the line's other end has
+        # wandered into the coil: it may then lie nearer the wrong end of the route.)
+        dd = np.array([[np.linalg.norm(Xs[a] - X[b]) for b in (0, -1)] for a in (0, -1)])
+        a_, b_ = np.unravel_index(np.argmin(dd), dd.shape)
+        if a_ != b_:
             Xs = Xs[::-1].copy()
         L_keep = self.model.L0
         self.model.L0 = Lr if Lmax is None else min(Lr, Lmax / 1.45 * 1.33)   # never longer than a body can stretch
@@ -771,7 +774,7 @@ class Tracker:
         X2, e2 = Xs, self._explained(net, Xs)
         self.model.prepare(m)
         q2 = self.model.quality(X2)
-        if e2 > ex + 0.05 or (e2 >= ex - 0.02 and Lr > 1.1 * Lf):
+        if e2 > ex + 0.05 or (e2 >= ex - 0.02 and (Lr > 1.1 * Lf or Lf > 1.2 * Lt >= 0.9 * Lr)):
             return X2, q2
         self.model.L0 = L_keep
         return X, q

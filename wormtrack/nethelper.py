@@ -119,7 +119,11 @@ class NetHelper:
 
 
 
-def trace_midline(mid, head, tail, R, step=1.0, beam=40):
+def path_len(P):
+    return float(np.linalg.norm(np.diff(P, axis=0), axis=1).sum())
+
+
+def trace_midline(mid, head, tail, R, step=1.0, beam=40, Lexp=None):
     """Follow the network's body trace from the head tip to the tail tip.
 
     A coiled worm crosses itself, so the trace is not a simple line that could be thinned and
@@ -128,6 +132,9 @@ def trace_midline(mid, head, tail, R, step=1.0, beam=40):
     one with the most "body" on it, preferring straight on and ground it has not covered yet.
     Where two ways on are about equally good it follows both; of the routes that arrive at the
     tail tip, the one that accounts for most of the trace wins.
+    With tail=None the trace is followed from `head` until the body runs out: in a tight
+    spiral the inner end often shows no tip the network is sure of, but the trace still ends
+    there.
     Returns (path N x 2 in x/y of the map, share of the trace it accounts for) or (None, 0)."""
     ys, xs = np.nonzero(mid > 0.2)
     if len(xs) < 10:
@@ -138,7 +145,8 @@ def trace_midline(mid, head, tail, R, step=1.0, beam=40):
     H, W = M.shape
     off = np.array([ox, oy], float)
     head = np.asarray(head, float) - off
-    tail = np.asarray(tail, float) - off
+    open_end = tail is None
+    tail = head if open_end else np.asarray(tail, float) - off
     look = max(3.0, 1.2 * R)
     rs = np.arange(1.0, look + 0.5, 1.0)
     fan = np.deg2rad(np.arange(-70, 71, 10.0))
@@ -146,6 +154,7 @@ def trace_midline(mid, head, tail, R, step=1.0, beam=40):
     lag = int(round(2.5 * R / step))
     rad = max(1, int(round(0.5 * R)))
     near_tail = max(1.5, 0.6 * R)
+    far_r = np.arange(look, 3.5 * R + 1.0, 1.0)
 
     def val(img, p):
         x = np.clip(p[..., 0], 0, W - 1.001); y = np.clip(p[..., 1], 0, H - 1.001)
@@ -170,7 +179,19 @@ def trace_midline(mid, head, tail, R, step=1.0, beam=40):
             body = val(M, rays).mean(1)
             score = (val(M, rays) * (1 - 0.8 * val(seen, rays))).mean(1) - turn
             k = int(np.argmax(score))
+            if open_end and body[k] >= 0.25:
+                # with no tip to aim at, the body ends where there is no new body ahead: at the
+                # inner end of a spiral the only body left is the turn already followed
+                # (where the body crosses itself, the ground just ahead has been covered too, but
+                # new body follows right behind the crossing)
+                fresh = (val(M, rays[k]) * (1 - val(seen, rays[k]))).mean()
+                if fresh < 0.25:
+                    far = p + far_r[:, None] * u[k][None, :]
+                    if (val(M, far) * (1 - val(seen, far))).max() < 0.5:
+                        body = body.copy(); body[k] = 0.0
             if body[k] < 0.25:
+                if open_end and len(path) * step > 3 * R:
+                    done.append([p, th, path, seen, sc, forks])   # the end of the body
                 continue                                    # ran out of body: not the route
             ways = [k]
             if forks > 0:                                   # a second way on, clearly apart
@@ -187,7 +208,7 @@ def trace_midline(mid, head, tail, R, step=1.0, beam=40):
                     c = pth[-lag]
                     cv2.circle(sn, (int(round(c[0])), int(round(c[1]))), rad, 1.0, -1)
                 r = [q, a[j], pth, sn, sc + float(score[j]), forks - (len(ways) > 1)]
-                if len(pth) * step > 3 * R and np.hypot(*(q - tail)) < near_tail:
+                if not open_end and len(pth) * step > 3 * R and np.hypot(*(q - tail)) < near_tail:
                     done.append(r)
                 else:
                     nxt.append(r)
@@ -200,12 +221,16 @@ def trace_midline(mid, head, tail, R, step=1.0, beam=40):
     by, bx = np.nonzero(M > 0.5)
     cand = []
     for r in done:
-        P = np.array(r[2] + [tail])
+        P = np.array(r[2] if open_end else r[2] + [tail])
         Q = P[::2]
         d2 = ((bx[:, None] - Q[None, :, 0]) ** 2 + (by[:, None] - Q[None, :, 1]) ** 2).min(1)
         cand.append((float((d2 <= R * R).mean()) if len(bx) else 0.0, len(P), P))
     top = max(c[0] for c in cand)
     # of the routes that account for the trace about equally well, the shortest: a longer one
     # has gone round some turn twice
-    bcov, _, best = min((c for c in cand if c[0] >= top - 0.02), key=lambda c: c[1])
+    good = [c for c in cand if c[0] >= top - 0.02]
+    if Lexp:
+        bcov, _, best = min(good, key=lambda c: abs(path_len(c[2]) - Lexp))
+    else:
+        bcov, _, best = min(good, key=lambda c: c[1])
     return best + off, bcov
