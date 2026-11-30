@@ -305,6 +305,133 @@ class PackWorker(QtCore.QThread):
             self.done.emit('', traceback.format_exc())
 
 
+VIDEO_EXTS = ('.avi', '.mp4', '.mov', '.mkv', '.m4v', '.mpg', '.mpeg', '.wmv')
+
+
+def find_video_for(project):
+    """The video of a project: the path stored in it, or else a video next to the project with the
+    same name (or the only video in that folder) - for projects moved from where they were made."""
+    try:
+        stored = str(np.load(project, allow_pickle=True)['video'])
+    except Exception:
+        stored = ''
+    if stored and os.path.exists(stored):
+        return stored
+    folder = os.path.dirname(os.path.abspath(project))
+    base = os.path.basename(project)[:-len('_wormtrack.npz')] if project.endswith('_wormtrack.npz') else ''
+    vids = [f for f in sorted(os.listdir(folder)) if f.lower().endswith(VIDEO_EXTS) and not f.startswith('.')]
+    names = [base, os.path.splitext(os.path.basename(stored))[0] if stored else '']
+    for f in vids:
+        if os.path.splitext(f)[0] in [n for n in names if n]:
+            return os.path.join(folder, f)
+    return os.path.join(folder, vids[0]) if len(vids) == 1 else ''
+
+
+def project_labels(project):
+    """(number of drawn bodies, tracked to the end) of a project file, without opening its video."""
+    D = np.load(project, allow_pickle=True)
+    n = len(D['lab_frames']) if 'lab_frames' in D.files else 0
+    have = np.isfinite(D['CL'][:, 0, 0])
+    tracked = bool(have.any()) and bool(have[int(np.argmax(have)):].all()) and have.sum() >= 200
+    return n, tracked
+
+
+class FolderPackWorker(QtCore.QThread):
+    """Builds the training packs of every labelled project in a folder and its sub-folders, so
+    that local training uses all of them. Packs that are already there and newer than their
+    project are kept; packs found in the folder (e.g. made for Google Colab) are copied in."""
+    note = QtCore.Signal(str)
+    done = QtCore.Signal(str, str)           # report, error
+
+    def __init__(self, folder, dest):
+        super().__init__()
+        self.a = (folder, dest)
+        self.stop = False
+
+    def run(self):
+        import shutil
+        from .results import find_projects
+        folder, dest = self.a
+        try:
+            from wormnet import data as WD
+            os.makedirs(dest, exist_ok=True)
+            built, kept, copied, skipped, failed = [], [], [], [], []
+            seen = set()
+            projects = [p for p, _ in find_projects([folder])]
+            # the project with the most drawn bodies wins when the same name is found twice
+            info = []
+            for p in projects:
+                try:
+                    n, tracked = project_labels(p)
+                except Exception as e:
+                    failed.append(f'{os.path.basename(p)}: {e}')
+                    continue
+                info.append((n, tracked, p))
+            info.sort(key=lambda t: -t[0])
+            for k, (n, tracked, p) in enumerate(info):
+                if self.stop:
+                    break
+                name = os.path.splitext(os.path.basename(p))[0]
+                if name in seen:
+                    continue
+                if n < 8 or not tracked:
+                    skipped.append(f'{name}: ' + (f'{n} drawn bodies (needs 8)' if n < 8 else 'not tracked to the end'))
+                    continue
+                seen.add(name)
+                fn = os.path.join(dest, name + '_pack_s2.npz')
+                if os.path.exists(fn) and os.path.getmtime(fn) >= os.path.getmtime(p):
+                    kept.append(name)
+                    continue
+                video = find_video_for(p)
+                if not video:
+                    failed.append(f'{name}: video not found (put it next to the project)')
+                    continue
+                self.note.emit(f'Building training pack {k + 1}/{len(info)}: {name}…')
+                try:
+                    src = WD.Source(p, video, 2, log=lambda *a: None)
+                    WD.make_pack(src, fn, (1152 // 2) // 16 * 16, 600, log=lambda *a: self.note.emit(
+                        f'Pack {k + 1}/{len(info)} ({name}): ' + ' '.join(str(x) for x in a)))
+                    built.append(name)
+                except Exception as e:
+                    failed.append(f'{name}: {e}')
+            # packs lying in the folder already (e.g. the ones made for Google Colab)
+            for root, subs, files in os.walk(folder):
+                subs[:] = [x for x in subs if not x.startswith('.')]
+                for f in files:
+                    if not (f.endswith('_pack_s2.npz') and not f.startswith('.')):
+                        continue
+                    name = f[:-len('_pack_s2.npz')]
+                    dst = os.path.join(dest, f)
+                    if name in seen or (os.path.exists(dst) and os.path.getmtime(dst) >= os.path.getmtime(os.path.join(root, f))):
+                        continue
+                    try:
+                        np.load(os.path.join(root, f)).files
+                    except Exception:
+                        failed.append(f'{f}: not a readable training pack')
+                        continue
+                    shutil.copy2(os.path.join(root, f), dst)
+                    seen.add(name)
+                    copied.append(name)
+            lines = []
+            if built:
+                lines.append(f'Built: {len(built)} ({", ".join(built)})')
+            if kept:
+                lines.append(f'Already there and up to date: {len(kept)} ({", ".join(kept)})')
+            if copied:
+                lines.append(f'Copied packs found in the folder: {len(copied)} ({", ".join(copied)})')
+            if skipped:
+                lines.append('Not used:\n  ' + '\n  '.join(skipped))
+            if failed:
+                lines.append('Problems:\n  ' + '\n  '.join(failed))
+            if self.stop:
+                lines.append('Stopped before the end.')
+            if not lines:
+                lines.append('No Wriggle projects (*_wormtrack.npz) found in that folder.')
+            self.done.emit('\n\n'.join(lines), '')
+        except Exception:
+            self.done.emit('', traceback.format_exc())
+
+
 class ColabExportWorker(QtCore.QThread):
     """Copies everything a Colab run needs into one folder (and builds the training pack when
     the project has hand labels)."""
@@ -1002,6 +1129,15 @@ class MainWindow(QtWidgets.QMainWindow):
             'and loaded; only a network that beats the starting one on the frames kept aside replaces it.')
         self.b_train.clicked.connect(self.train_local)
         gl.addWidget(self.b_train, 8, 0, 1, 2)
+        self.b_train_folder = QtWidgets.QPushButton('Add labels from a folder of projects…')
+        self.b_train_folder.setToolTip(
+            'Pick a folder (e.g. the one with all your finished videos, sub-folders included).\n'
+            'Every project with at least 8 drawn bodies, tracked to the end, gets its training pack built,\n'
+            'so that "Train the network on this computer" uses all of them and does not forget older videos.\n'
+            'The video must be where the project says, or next to the project. Packs already made are kept.')
+        self.b_train_folder.clicked.connect(self.packs_from_folder)
+        gl.addWidget(self.b_train_folder, 9, 0, 1, 2)
+        self.folder_worker = None
         self.train_proc = None
         for b in (self.b_lab_undo, self.b_lab_done, self.b_lab_skip):
             b.setEnabled(False)
@@ -2729,6 +2865,39 @@ class MainWindow(QtWidgets.QMainWindow):
             self.pack_worker.start()
         else:
             self._train_start('', '')
+
+    def packs_from_folder(self, _=None, folder=None):
+        if self.folder_worker is not None:                    # running: the button stops it
+            self.folder_worker.stop = True
+            self.b_train_folder.setText('Stopping after this video…')
+            return
+        if folder is None:
+            folder = QtWidgets.QFileDialog.getExistingDirectory(
+                self, 'Folder with your finished projects (sub-folders are searched too)',
+                os.path.dirname(self.project_fn) if self.project_fn else os.path.expanduser('~'))
+        if not folder:
+            return
+        w = self.folder_worker = FolderPackWorker(folder, TRAIN_DIR)
+        w.note.connect(lambda m: self.statusBar().showMessage(m))
+        w.done.connect(self._packs_done)
+        self.b_train.setEnabled(False)
+        self.b_train_folder.setText('Stop building packs')
+        self.statusBar().showMessage('Looking for labelled projects…')
+        w.start()
+
+    def _packs_done(self, report, err):
+        self.folder_worker = None
+        self.b_train.setEnabled(True)
+        self.b_train_folder.setText('Add labels from a folder of projects…')
+        self.statusBar().clearMessage()
+        if err:
+            QtWidgets.QMessageBox.warning(self, APP_NAME, err)
+            return
+        import glob
+        n = len(glob.glob(os.path.join(TRAIN_DIR, '*_pack_s*.npz')))
+        QtWidgets.QMessageBox.information(
+            self, APP_NAME, report + f'\n\n{n} training pack(s) are now ready. "Train the network on this computer…" '
+            'will use all of them.')
 
     def _train_start(self, _pack, err):
         import glob, shutil

@@ -195,6 +195,14 @@ To include videos you trained on Colab, copy their `*_pack_s2.npz` files from `W
 
 The same from the command line, on a computer with an NVIDIA card: `python -m wormnet.prepare gili01_wormtrack.npz gili01.avi --scale 2` writes the training pack, `python -m wormnet.train *_pack_s2.npz --epochs 15 --out wormnet.pt` trains (add `--resume old.pt` to continue from an existing network), and `python -m wormnet.evaluate <pack> <network.pt …>` scores networks on the held-out frames.
 
+**Add labels from a folder of projects…** (group 7) brings in the drawn bodies of all your
+finished videos at once: pick the folder (e.g. `completed wriggles`; sub-folders are searched too).
+Every project with at least 8 drawn bodies that is tracked to the end gets its training pack
+built (a few minutes per video), and `*_pack_s2.npz` files already lying there (e.g. made for
+Colab) are copied in. The video must be where the project says, or next to the project. Packs
+that are already up to date are not built again. Training on all packs keeps the network from
+forgetting older videos while it learns the new one.
+
 ### Using the trained network
 Put the network file (`wormnet*.pt`) next to the video, or in a folder called `Wriggle` in your home folder; it is loaded when a video
 or project is opened (and takes the place of the network that comes with the app), or use "Load network (wormnet.pt)…". Frames tracked from then on use
