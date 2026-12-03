@@ -151,6 +151,14 @@ def _measure(ctx, log):
     assert 45 < np.nanmedian(M['length']) < 65 and dl < 4 and ds < 0.08 and dc < 0.15, note
     rows = MX.summarize(M, np.ones(tr.nfr, bool), tr.fps)
     assert len(rows) > 10, 'summary too short'
+    # where in the dish: the synthetic worm stays inside the dish floor
+    r = MX.dish_radius_fraction(np.nanmean(tr.CL, axis=1), tr.circle, tr.wall)
+    occ, n = MX.ring_occupancy(r, np.isfinite(r), 5)
+    assert n > 0.9 * tr.nfr and abs(occ.sum() - 100) < 1e-6 and np.nanmax(r) < 1.2, f'ring analysis: {occ}, max r {np.nanmax(r):.2f}'
+    bouts = MX.search_bouts(tr.CL, tr.fps, M['head_hidden'])
+    for a, b in bouts:
+        assert 0 <= a <= b < tr.nfr
+    note += f'; dish: median {100 * np.nanmedian(r):.0f} % of the radius; head searching {len(bouts)} stretch(es)'
     ctx.update(M=M, pxmm=pxmm)
     return note
 

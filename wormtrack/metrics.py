@@ -361,3 +361,120 @@ def validate(CL, frames, head, tail, width_px, px_per_mm=None, hidden=None):
     err = np.fmax(np.where(ident == 1, hh, ht), np.where(ident == 1, tt, th))
     bad = (ident == 0) | (err > width_px)
     return rows, dict(ident=ident, head_err=hh, tail_err=tt, bad=bad & tracked)
+
+
+# ---- where in the dish (rings from the centre, as in a Sholl analysis) ------------------
+def dish_radius_fraction(P, circle, wall=None):
+    """Distance of the points P (frames x 2, full-res px) from the dish centre, as a fraction of
+    the dish floor's radius: 0 = centre, 1 = the inner wall. circle = (cx, cy, r) of the rim at
+    working resolution (as saved in the project); wall = the inner wall line as a fraction of the
+    rim (find_wall), or None: the floor is then taken to end at 88 % of the rim."""
+    from .wormseg import _wall_radius
+    cx, cy, r = [4.0 * float(v) for v in circle[:3]]        # working res (1/4) -> full res
+    P = np.asarray(P, float)
+    dx, dy = P[..., 0] - cx, P[..., 1] - cy
+    rw = (_wall_radius(wall, np.arctan2(dy, dx)) if wall is not None and np.size(wall) else 0.88) * r
+    return np.hypot(dx, dy) / rw
+
+
+def dish_xy(P, circle, rfrac):
+    """Positions relative to the dish centre in units of the floor radius (for a map of where
+    the animal was): the point's direction, at its distance rfrac."""
+    cx, cy = 4.0 * float(circle[0]), 4.0 * float(circle[1])
+    d = np.asarray(P, float) - [cx, cy]
+    with np.errstate(invalid='ignore', divide='ignore'):
+        return d * (np.asarray(rfrac, float) / np.hypot(d[:, 0], d[:, 1]))[:, None]
+
+
+def ring_edges(n, equal_area=False):
+    """Edges of n rings from the centre (0) to the wall (1). Equal width, or equal area (each ring
+    then covers the same share of the floor, so a worm wandering at random spends the same
+    time in each)."""
+    k = np.arange(n + 1) / n
+    return np.sqrt(k) if equal_area else k
+
+
+def ring_occupancy(rfrac, sel, n=5, equal_area=False):
+    """% of the selected frames spent in each ring (the outermost also takes in the frames on
+    the wall itself, beyond 1)."""
+    e = ring_edges(n, equal_area)
+    r = np.asarray(rfrac, float)[sel]
+    r = r[np.isfinite(r)]
+    if not len(r):
+        return np.full(n, np.nan), 0
+    idx = np.clip(np.searchsorted(e, r, side='right') - 1, 0, n - 1)
+    return 100.0 * np.bincount(idx, minlength=n) / len(r), len(r)
+
+
+# ---- head searching: the body lies still while the head moves about ------------------------
+SEARCH_DEFAULTS = dict(rear_max=0.04, head_min=0.04, min_s=3.0, gap_s=1.5)
+
+
+def search_signals(CL, fps, head_hidden=None):
+    """Per frame: (movement of the rear half, path of the head tip), both in body lengths per
+    second, over about 2 s. The rear half's movement is the median over its points, so a
+    tail that waves a little does not count as moving."""
+    CL = np.asarray(CL, float)
+    nf, n = CL.shape[:2]
+    rear = np.full(nf, np.nan)
+    head = np.full(nf, np.nan)
+    if nf < 3 or not np.isfinite(CL[:, 0, 0]).any():
+        return rear, head
+    X = _nanmovmean(CL, max(1, int(round(0.2 * fps))), axis=0)
+    L = np.nanmedian(np.linalg.norm(np.diff(CL, axis=1), axis=2).sum(1))
+    w = max(2, int(round(fps)))
+    h = w // 2
+    if nf > 2 * h + 1:
+        post = X[:, n // 2:]
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', RuntimeWarning)
+            rear[h:nf - h] = np.nanmedian(np.linalg.norm(post[2 * h:] - post[:nf - 2 * h], axis=2), axis=1) / L
+    rear = _nanmovmean(rear, 2 * w)
+    step = np.r_[np.nan, np.linalg.norm(np.diff(X[:, 0], axis=0), axis=1)]
+    step[step > 0.05 * L] = np.nan                  # a jump of the fitted tip, not a movement
+    if head_hidden is not None:
+        step = np.where(np.asarray(head_hidden, bool), np.nan, step)
+    seen = _nanmovmean(np.isfinite(step).astype(float), 2 * w)
+    head = np.where(seen > 0.6, _nanmovmean(step, 2 * w) * fps / L, np.nan)
+    return rear, head
+
+
+def search_bouts(CL, fps, head_hidden=None, rear_max=0.04, head_min=0.04, min_s=3.0, gap_s=1.5):
+    """Stretches of head searching: the rear half of the body moves less than rear_max body
+    lengths per second while the head tip covers more than head_min body lengths per second.
+    Stretches closer than gap_s are joined; shorter than min_s are dropped.
+    Returns a list of (first frame, last frame)."""
+    rear, head = search_signals(CL, fps, head_hidden)
+    with np.errstate(invalid='ignore'):
+        m = (rear < rear_max) & (head > head_min)
+    idx = np.flatnonzero(np.diff(np.r_[0, m.astype(int), 0]))
+    out = []
+    for a, b in zip(idx[::2], idx[1::2]):
+        if out and a - out[-1][1] <= gap_s * fps:
+            out[-1][1] = b
+        else:
+            out.append([a, b])
+    return [(int(a), int(b) - 1) for a, b in out if b - a >= min_s * fps]
+
+
+def bouts_mask(bouts, n):
+    m = np.zeros(n, bool)
+    for a, b in np.asarray(bouts, int).reshape(-1, 2):
+        m[max(int(a), 0):int(b) + 1] = True
+    return m
+
+
+def search_rows(bouts, sel, valid, fps):
+    """Summary rows for head searching within the selected frames."""
+    s = sel & valid
+    n = int(s.sum())
+    if not n:
+        return []
+    m = bouts_mask(bouts, len(sel)) & s
+    inside = [(a, b) for a, b in np.asarray(bouts, int).reshape(-1, 2) if s[a:b + 1].any()]
+    durs = [m[a:b + 1].sum() / fps for a, b in inside]
+    rows = [('Head searching', f'{100 * m.sum() / n:.1f}', '% of time'),
+            ('Head searching, bouts', f'{len(inside)}', f'{len(inside) / (n / fps) * 60:.2f} per min')]
+    if durs:
+        rows.append(('Head searching, bout length, median', f'{np.median(durs):.1f}', 's'))
+    return rows

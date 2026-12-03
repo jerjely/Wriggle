@@ -27,6 +27,11 @@ KEYS = [
     ('tail_angle', '|Tail angle|, median', 'deg'),
     ('head_sweeps', 'Head sweeps (>20°)', '/min'),
     ('tail_sweeps', 'Tail sweeps (>20°)', '/min'),
+    ('searching', 'Head searching', '%'),
+    ('search_rate', 'Head searching, bouts', '/min'),
+    ('centre_dist', 'Distance from the dish centre, median', '% of radius'),
+    ('ring_inner', 'Time in the centre ring', '%'),
+    ('ring_outer', 'Time in the outer ring', '%'),
 ]
 LABEL = {k: l for k, l, _ in KEYS}
 
@@ -69,6 +74,25 @@ def key_values(M, sel, fps, exclude=None, manual=None):
     v['distance'] = dist
     v['distance_rate'] = dist / (sa.sum() / fps) * 60 if sa.sum() > fps else np.nan
     v['frames'] = n
+    # head searching and where in the dish: like activity, these need no tips
+    ns = int(sa.sum())
+    srch = M.get('search')
+    if srch is not None and ns:
+        v['searching'] = 100.0 * float(srch[sa].mean())
+        starts = np.flatnonzero(np.diff(np.r_[0, srch.astype(int)]) == 1)
+        v['search_rate'] = float(sa[starts].sum()) / (ns / fps) * 60 if ns > fps else np.nan
+    else:
+        v['searching'] = v['search_rate'] = np.nan
+    r = M.get('dish_r')
+    if r is not None and ns:
+        nr, eq = M.get('rings', (5, False))
+        occ, k = MX.ring_occupancy(r, sa, nr, eq)
+        rr = np.asarray(r, float)[sa]
+        rr = rr[np.isfinite(rr)]
+        v['centre_dist'] = 100.0 * float(np.median(np.minimum(rr, 1.0))) if len(rr) else np.nan
+        v['ring_inner'], v['ring_outer'] = (float(occ[0]), float(occ[-1])) if k else (np.nan, np.nan)
+    else:
+        v['centre_dist'] = v['ring_inner'] = v['ring_outer'] = np.nan
     return v
 
 
@@ -81,6 +105,29 @@ def load_light(fn):
     M = MX.compute(CL, fps, px if px > 0 else None, width_px=2 * R * 4,
                    ES=D['ES'] if 'ES' in D.files else None, NC=D['NC'] if 'NC' in D.files else None,
                    AC=D['AC'] if 'AC' in D.files else None, MC=D['MC'] if 'MC' in D.files else None)
+    if 'circle' in D.files and np.all(np.isfinite(np.asarray(D['circle'], float))):
+        P = np.asarray(D['MC'], float).copy() if 'MC' in D.files else np.full((len(CL), 2), np.nan)
+        miss = ~np.isfinite(P[:, 0])
+        with np.errstate(invalid='ignore'):
+            import warnings
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore', RuntimeWarning)
+                P[miss] = np.nanmean(CL[miss], axis=1)
+        wall = np.atleast_1d(D['wall']).astype(float) if 'wall' in D.files else np.array([np.nan])
+        M['dish_r'] = MX.dish_radius_fraction(P, D['circle'], wall if np.all(np.isfinite(wall)) else None)
+        M['rings'] = (int(D['rings']) if 'rings' in D.files else 5,
+                      bool(D['rings_equal']) if 'rings_equal' in D.files else False)
+    if 'search_bouts' in D.files:
+        bouts = np.asarray(D['search_bouts'], int).reshape(-1, 2)
+    else:
+        p = dict(MX.SEARCH_DEFAULTS)
+        if 'search_params' in D.files:
+            try:
+                p.update(json.loads(str(D['search_params'])))
+            except Exception:
+                pass
+        bouts = MX.search_bouts(CL, fps, M['head_hidden'] | ~M['valid'], **p)
+    M['search'] = MX.bouts_mask(bouts, len(CL))
     t = np.arange(len(CL)) / fps
     a0, a1 = (float(D['range'][0]), float(D['range'][1])) if 'range' in D.files else (0.0, t[-1])
     mode = ['none', 'head', 'tail', 'either'][int(D['exclusion'])] if 'exclusion' in D.files else 'none'
@@ -114,8 +161,8 @@ class ResultsTab(QtWidgets.QWidget):
             ('compactness', 'Compactness', '0-1', 'all'), ('coiling', 'Coiling', 'turns', 'all'),
             ('head_speed', 'Head speed', 'speed', 'head'), ('tail_speed', 'Tail speed', 'speed', 'tail'),
             ('head_angle', 'Head angle', 'deg', 'head'), ('tail_angle', 'Tail angle', 'deg', 'tail')]
-    BINS = ['distance', 'activity', 'active', 'length', 'straightness', 'compactness', 'coiling', 'head_speed', 'tail_speed', 'centroid_speed',
-            'head_angle', 'head_seen', 'tail_seen']
+    BINS = ['distance', 'activity', 'active', 'searching', 'centre_dist', 'ring_outer', 'length', 'straightness',
+            'compactness', 'coiling', 'head_speed', 'tail_speed', 'centroid_speed', 'head_angle', 'head_seen', 'tail_seen']
 
     def __init__(self, win):
         super().__init__()
@@ -141,7 +188,40 @@ class ResultsTab(QtWidgets.QWidget):
                 p.setLabel('left', '% of time')
             self.hplots[key] = p
         top.addWidget(self.gw)
-        top.setSizes([520, 900])
+        dish = QtWidgets.QWidget()
+        dl = QtWidgets.QVBoxLayout(dish)
+        dl.setContentsMargins(0, 0, 0, 0)
+        dl.addWidget(QtWidgets.QLabel('<b>Where in the dish</b> (body centre; rings from the centre to the wall)'))
+        rr = QtWidgets.QHBoxLayout()
+        rr.addWidget(QtWidgets.QLabel('Rings'))
+        self.spin_rings = QtWidgets.QSpinBox(minimum=2, maximum=20, value=5)
+        self.spin_rings.setToolTip('Number of rings from the dish centre to the inner wall (as in a Sholl analysis).')
+        rr.addWidget(self.spin_rings)
+        self.chk_equal = QtWidgets.QCheckBox('equal area')
+        self.chk_equal.setToolTip('Off: rings of equal width. On: rings of equal area, so an animal wandering at '
+                                  'random would spend the same time in each.')
+        rr.addWidget(self.chk_equal)
+        rr.addStretch(1)
+        dl.addLayout(rr)
+        for w in (self.spin_rings, self.chk_equal):
+            (w.valueChanged if w is self.spin_rings else w.toggled).connect(self._rings_changed)
+        self.dw = pg.GraphicsLayoutWidget()
+        self.pring = self.dw.addPlot(row=0, col=0)
+        self.pring.setMouseEnabled(x=False, y=False)
+        self.pring.setMenuEnabled(False)
+        self.pring.setLabel('left', '% of time')
+        self.pring.setLabel('bottom', 'ring (1 = centre)')
+        self.pring.showGrid(y=True, alpha=0.15)
+        self.pmap = self.dw.addPlot(row=1, col=0)
+        self.pmap.setAspectLocked(True)
+        self.pmap.setMouseEnabled(x=False, y=False)
+        self.pmap.setMenuEnabled(False)
+        self.pmap.hideAxis('left')
+        self.pmap.hideAxis('bottom')
+        self.pmap.invertY(True)
+        dl.addWidget(self.dw, 1)
+        top.addWidget(dish)
+        top.setSizes([480, 820, 330])
         lay.addWidget(top, 3)
         row = QtWidgets.QHBoxLayout()
         row.addWidget(QtWidgets.QLabel('Over time, in bins of'))
@@ -190,6 +270,7 @@ class ResultsTab(QtWidgets.QWidget):
             p.addItem(pg.BarGraphItem(x0=e[:-1], x1=e[1:], height=100 * h / len(x),
                                       brush=(70, 130, 200), pen=pg.mkPen('w', width=0.5)))
             p.addItem(pg.InfiniteLine(np.median(x), pen=pg.mkPen((200, 60, 40), width=1.5)))
+        self._draw_dish(M, sel & ~st['manual'] if st.get('manual') is not None else sel)
         # per time bin
         t = np.arange(len(sel)) / fps
         fr = np.flatnonzero(sel)
@@ -211,6 +292,73 @@ class ResultsTab(QtWidgets.QWidget):
                 self.bins.setItem(r, c, QtWidgets.QTableWidgetItem(v))
         self.bins.resizeColumnsToContents()
         self.bin_heads = heads
+
+    def set_rings(self, n, equal):
+        for w in (self.spin_rings, self.chk_equal):
+            w.blockSignals(True)
+        self.spin_rings.setValue(int(n))
+        self.chk_equal.setChecked(bool(equal))
+        for w in (self.spin_rings, self.chk_equal):
+            w.blockSignals(False)
+
+    def _rings_changed(self, *_):
+        w = self.win
+        if getattr(w, 'M', None) is not None and getattr(w, 'tr', None) is not None:
+            w.M['rings'] = (self.spin_rings.value(), self.chk_equal.isChecked())
+            w._update_table()                # the summary (here and on the Tracking tab) has the rings
+            w.save_project(quiet=True)
+
+    def ring_rows(self, M, sel):
+        """Summary rows: share of time in each ring, by the body centre."""
+        r = M.get('dish_r')
+        if r is None or not np.isfinite(np.asarray(r, float)[sel & M['valid']]).any():
+            return []
+        n, eq = self.spin_rings.value(), self.chk_equal.isChecked()
+        occ, k = MX.ring_occupancy(r, sel & M['valid'], n, eq)
+        e = MX.ring_edges(n, eq)
+        rr = np.asarray(r, float)[sel & M['valid']]
+        rr = rr[np.isfinite(rr)]
+        rows = [('Distance from the dish centre, median', f'{100 * np.median(np.minimum(rr, 1)):.0f}',
+                 '% of the radius (100 = wall)')]
+        for j in range(n):
+            rows.append((f'Time in ring {j + 1} of {n}' + (' (centre)' if j == 0 else ' (wall)' if j == n - 1 else ''),
+                         f'{occ[j]:.1f}', f'% · {100 * e[j]:.0f}–{100 * e[j + 1]:.0f} % of radius'))
+        return rows
+
+    def _draw_dish(self, M, sel):
+        self.pring.clear()
+        self.pmap.clear()
+        r = M.get('dish_r')
+        if r is None:
+            return
+        s = sel & M['valid']
+        n, eq = self.spin_rings.value(), self.chk_equal.isChecked()
+        occ, k = MX.ring_occupancy(r, s, n, eq)
+        self.pring.setTitle(f'Time in each ring, n = {k} frames', size='9pt')
+        if k:
+            self.pring.addItem(pg.BarGraphItem(x=np.arange(1, n + 1), height=occ, width=0.8,
+                                               brush=(70, 130, 200), pen=pg.mkPen('w', width=0.5)))
+            self.pring.getAxis('bottom').setTicks([[(j + 1, str(j + 1)) for j in range(n)]])
+        xy = M.get('dish_xy')
+        if xy is None:
+            return
+        P = np.asarray(xy, float)[s]
+        P = P[np.isfinite(P).all(1)]
+        if len(P):
+            H, _, _ = np.histogram2d(P[:, 0], P[:, 1], bins=80, range=[[-1.15, 1.15], [-1.15, 1.15]])
+            H = np.log1p(H)
+            img = pg.ImageItem(H)
+            img.setLookupTable(pg.colormap.get('inferno').getLookupTable(nPts=256))
+            img.setLevels((0, max(H.max(), 1e-6)))
+            img.setRect(QtCore.QRectF(-1.15, -1.15, 2.3, 2.3))
+            self.pmap.addItem(img)
+        th = np.linspace(0, 2 * np.pi, 200)
+        for j, e in enumerate(MX.ring_edges(n, eq)[1:]):
+            c = pg.PlotCurveItem(e * np.cos(th), e * np.sin(th),
+                                 pen=pg.mkPen((255, 255, 255, 220 if j == n - 1 else 120), width=1.5 if j == n - 1 else 1))
+            self.pmap.addItem(c)
+        self.pmap.setRange(xRange=(-1.15, 1.15), yRange=(-1.15, 1.15), padding=0)
+        self.pmap.setTitle('Where the body centre was (brighter = longer)', size='9pt')
 
     def export_bins(self):
         if self.state is None:

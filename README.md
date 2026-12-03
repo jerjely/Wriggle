@@ -122,6 +122,33 @@ macOS: the first time, right-click `start.command` → Open. For an NVIDIA card,
     Rows of the same group stay together. In the Groups list under the plot, drag a group (or
     use ▲▼) to change the order of the table, the plot and the CSV; double-click it (or
     "Colour…") to change its colour. "Save list…" keeps the order and the colours.
+11. **Head searching.** Some animals lie still while only the head moves about, searching. Wriggle
+    finds these stretches by itself: the rear half of the body moves less than 0.04 body lengths
+    per second while the head tip covers more than 0.04 body lengths per second (both over about
+    2 s; stretches shorter than 3 s are dropped, gaps under 1.5 s are joined). They are the orange
+    bands on the "Head searching" strip of the plots, and "head searching" shows on the video
+    while you play it. Drag the edges of a band to change a stretch; add one with "Head searching
+    from this frame…" (or H, then H again at its last frame), remove one with "Remove the stretch
+    here". "Find again…" (group 5) finds them again with settings you can change (it replaces
+    changes made by hand). The share of time, the number of bouts and their length go into the
+    summary, the Results and Compare tabs and the CSVs; the stretches are saved in the project.
+12. **Where in the dish (rings).** The Results tab shows how much of the time the body centre
+    spends in each of a number of rings from the dish centre to the inner wall (as in a Sholl
+    analysis), with a map of where the body centre was. Choose the number of rings and whether
+    they have equal width or equal area (equal area: an animal wandering at random spends the same
+    time in each). The summary also gives the median distance from the centre (% of the radius,
+    100 = the wall); Compare has the distance and the time in the centre and the outer ring.
+    The dish is the one Wriggle detects (the dashed circle, "Show detected dish rim"), and its
+    floor is taken to end at the inner wall line.
+13. **Batch: a folder of videos.** "Batch: a folder of videos…" (group 1) lists every video in a
+    folder (sub-folders too) and opens the first one. Scrub to an early frame where the worm is
+    clear, "Draw the body here", draw it head to tail, press Enter, then "Track this one in the
+    background, open the next". The video is tracked from that frame to the end in the
+    background, one video per processor core (choose how many run at the same time), and the
+    next video opens straight away: its background was built while you drew on the previous
+    one. Videos already tracked are marked as such; stopped or interrupted ones carry on where
+    they stopped when you start the batch on the folder again. Afterwards double-click any video
+    in the list to check and correct it as usual.
 
 ## Head/tail check and validation
 - **Head/tail plot.** The gut contents make a dark/light pattern along the body that stays
@@ -245,6 +272,9 @@ Without `--networks`, every `wormnet*.pt` in the current folder is used. `--jobs
 | centroid_speed | speed of the body centre |
 | head_hidden / tail_hidden | 1 = the tip is not seen (not a free tip of the silhouette and not found by the network); its position is then only where the model stopped, so it is left out of the summary medians |
 | sweeps/min | head or tail swings larger than 20° |
+| head_searching | 1 = the frame is in a stretch of head searching (body still, head moving; found automatically, can be changed by hand) |
+| dist_from_dish_centre_frac | distance of the body centre from the dish centre: 0 = centre, 1 = the inner wall (beyond 1 = on the wall) |
+| ring_of_N | which of the N rings the body centre is in (1 = centre) |
 
 Speeds are smoothed over 0.2 s (positions), plots over 0.5 s.
 
