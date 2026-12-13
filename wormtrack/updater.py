@@ -254,7 +254,7 @@ def apply_source_zip(zpath, root, version):
 
 def start_windows_installer(path):
     flags = 0x00000008 | 0x00000200          # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-    subprocess.Popen([path, '/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS'],
+    subprocess.Popen([path, '/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS', '/RESTARTAPP'],
                      creationflags=flags, close_fds=True)
 
 
@@ -437,7 +437,7 @@ class Updater(QtCore.QObject):
             if self.popen is subprocess.Popen:
                 start_windows_installer(path)
             else:
-                self.popen([path, '/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS'])
+                self.popen([path, '/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS', '/RESTARTAPP'])
             QtWidgets.QApplication.instance().quit()
             return True
         self.open_page(rel)

@@ -59,9 +59,18 @@ Name: "{group}\Uninstall {#AppTitle}"; Filename: "{uninstallexe}"
 Name: "{userdesktop}\{#AppTitle}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
 
 [Run]
-; no skipifsilent: after a silent update (started by Wriggle's "Update now") Wriggle starts again by itself
-Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppTitle}}"; Flags: nowait postinstall
+; normal install: the "Launch Wriggle" tick box at the end
+Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppTitle}}"; Flags: nowait postinstall skipifsilent
+; silent update started by Wriggle's "Update now" (/RESTARTAPP): start Wriggle again by itself.
+; Only then - a plain silent install (e.g. the build test) must not leave Wriggle running.
+Filename: "{app}\{#AppExe}"; Flags: nowait; Check: RestartAfterUpdate
 
 [InstallDelete]
 ; remove files of an older version before copying the new one
 Type: filesandordirs; Name: "{app}\_internal"
+
+[Code]
+function RestartAfterUpdate: Boolean;
+begin
+  Result := WizardSilent and (Pos('/RESTARTAPP', Uppercase(GetCmdTail)) > 0);
+end;
