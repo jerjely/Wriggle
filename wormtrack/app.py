@@ -273,12 +273,8 @@ def training_device():
     """What PyTorch can train on here: 'cuda' (NVIDIA card), 'mps' (Apple silicon), 'cpu', or
     None without PyTorch."""
     try:
-        import torch
-        if torch.cuda.is_available():
-            return 'cuda'
-        if torch.backends.mps.is_available():
-            return 'mps'
-        return 'cpu'
+        from wormnet.devcheck import pick_device
+        return pick_device(training=True)       # the GPU only if it matches the CPU
     except Exception:
         return None
 
@@ -517,7 +513,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.excl_start = None
         self.excl_bands = []
         self.batch = None             # the batch window (batch.py), while one is open
-        self.search_bouts = []        # head searching: [first, last] frames
+        self.search_bouts = []        # head exploration behavior: [first, last] frames
         self.search_params = dict(MX.SEARCH_DEFAULTS)
         self.search_edited = False    # changed by hand: not detected again by itself
         self.search_start = None
@@ -562,7 +558,16 @@ class MainWindow(QtWidgets.QMainWindow):
         b_about.setAutoRaise(True)
         b_about.setToolTip(f'{APP_NAME} {APP_VERSION}')
         b_about.clicked.connect(self.show_about)
-        self.tabs.setCornerWidget(b_about, QtCore.Qt.TopRightCorner)
+        from .updater import Updater, make_label
+        rc = QtWidgets.QWidget()
+        rl = QtWidgets.QHBoxLayout(rc)
+        rl.setContentsMargins(0, 0, 4, 0)
+        rl.setSpacing(2)
+        self.lbl_version = make_label()
+        rl.addWidget(self.lbl_version)
+        rl.addWidget(b_about)
+        self.updater = Updater(self, self.lbl_version, APP_VERSION, APP_NAME)
+        self.tabs.setCornerWidget(rc, QtCore.Qt.TopRightCorner)
         hm = self.menuBar().addMenu('&Help')
         act = hm.addAction(f'About {APP_NAME}')
         act.setMenuRole(QtGui.QAction.AboutRole)
@@ -683,7 +688,7 @@ class MainWindow(QtWidgets.QMainWindow):
             ('vis', 'Tip not seen (red = head, green = tail, grey = left out of the analysis)',
              'A tip counts as seen when it sticks out of the body outline or when the network finds it.\n'
              'Where it is not seen, its position is only where the fitted line stopped.'),
-            ('search', 'Head searching (orange): body still, head moving. Drag the edges of a stretch to change it',
+            ('search', 'Head exploration behavior (orange): body still, head moving. Drag the edges of a stretch to change it',
              'Stretches where the rear half of the body lies still while the head moves about,\n'
              'found automatically (group 5, "Find again…"). Drag the edges of an orange stretch to\n'
              'move them; add or remove stretches with the buttons in group 5 (or the H key).'),
@@ -1035,19 +1040,19 @@ class MainWindow(QtWidgets.QMainWindow):
         self.b_exdel.clicked.connect(self.remove_exclusion)
         self.lbl_ex = QtWidgets.QLabel('Left out by hand: nothing')
         self.lbl_ex.setWordWrap(True)
-        self.b_srch = QtWidgets.QPushButton('Head searching from this frame…')
-        self.b_srch.setToolTip('Mark a stretch of head searching by hand: go to its first frame and press this '
+        self.b_srch = QtWidgets.QPushButton('Head exploration from this frame…')
+        self.b_srch.setToolTip('Mark a stretch of head exploration by hand: go to its first frame and press this '
                                '(or H), then go to its last frame and press it again. Esc cancels.\n'
                                'The edges of every stretch can also be dragged on the orange strip of the plots.')
         self.b_srch.clicked.connect(self.mark_search)
         self.b_srchdel = QtWidgets.QPushButton('Remove the stretch here')
-        self.b_srchdel.setToolTip('Removes the head-searching stretch that contains the current frame.')
+        self.b_srchdel.setToolTip('Removes the head-exploration stretch that contains the current frame.')
         self.b_srchdel.clicked.connect(self.remove_search)
         self.b_srchauto = QtWidgets.QPushButton('Find again…')
-        self.b_srchauto.setToolTip('Finds the head-searching stretches automatically again, with settings you can '
+        self.b_srchauto.setToolTip('Finds the head-exploration stretches automatically again, with settings you can '
                                    'change.\nStretches you changed by hand are replaced.')
         self.b_srchauto.clicked.connect(self.detect_search_dialog)
-        self.lbl_srch = QtWidgets.QLabel('Head searching: –')
+        self.lbl_srch = QtWidgets.QLabel('Head exploration behavior: –')
         self.lbl_srch.setWordWrap(True)
         self.chk_rel = QtWidgets.QCheckBox('Speed relative to body (removes whole-body motion)')
         self.chk_rel.toggled.connect(self._update_plots)
@@ -1444,6 +1449,13 @@ class MainWindow(QtWidgets.QMainWindow):
             self._search_loaded = False
         if 'rings' in extra:
             self.res_tab.set_rings(int(extra['rings']), bool(extra.get('rings_equal', False)))
+        lp = dict(MX.LOCO_DEFAULTS)
+        if 'loco_params' in extra:
+            try:
+                lp.update(json.loads(str(extra['loco_params'])))
+            except Exception:
+                pass
+        self.res_tab.set_loco(lp)
         if 'dish_mm' in extra:
             self.spin_dish.blockSignals(True)
             self.spin_dish.setValue(float(extra['dish_mm']))
@@ -1620,7 +1632,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.info_text.setPos(4, 4)
         insrch = (not self.validating and not self.labelling and
                   any(a <= i <= b for a, b in self.search_bouts))
-        self.search_text.setText(' head searching ' if insrch else '')
+        self.search_text.setText(' head exploration ' if insrch else '')
         self.search_text.setVisible(insrch)
         self.search_text.setPos(4, small.shape[0] - 4)
 
@@ -2707,7 +2719,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 plot.addItem(it, ignoreBounds=True)
                 self.excl_bands.append((it, plot))
 
-    # ---- head searching ------------------------------------------------------------------
+    # ---- head exploration ------------------------------------------------------------------
     def _add_dish(self, M):
         """Distance of the body centre (and of the head) from the dish centre, as a fraction of
         the floor's radius (0 = centre, 1 = the inner wall), for the ring analysis."""
@@ -2717,6 +2729,7 @@ class MainWindow(QtWidgets.QMainWindow):
             M['dish_r'] = M['dish_r_head'] = np.full(n, np.nan)
             M['dish_xy'] = np.full((n, 2), np.nan)
             M['rings'] = (self.res_tab.spin_rings.value(), self.res_tab.chk_equal.isChecked())
+            M['loco'] = self.res_tab.loco_params()
             return
         P = np.asarray(tr.MC, float).copy()
         miss = ~np.isfinite(P[:, 0])
@@ -2727,6 +2740,8 @@ class MainWindow(QtWidgets.QMainWindow):
         M['dish_r_head'] = MX.dish_radius_fraction(tr.CL[:, 0], tr.circle, tr.wall)
         M['dish_xy'] = MX.dish_xy(P, tr.circle, M['dish_r'])
         M['rings'] = (self.res_tab.spin_rings.value(), self.res_tab.chk_equal.isChecked())
+        M['dish_c'] = (4.0 * float(tr.circle[0]) / M['k'], 4.0 * float(tr.circle[1]) / M['k'])
+        M['loco'] = self.res_tab.loco_params()
 
     def _detect_search(self):
         if self.tr is None or self.M is None:
@@ -2762,33 +2777,33 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.search_start is None:
             self.search_start = int(self.cur)
             self._update_search_ui()
-            self.statusBar().showMessage(f'Head searching from frame {self.cur}: go to the last frame of the '
+            self.statusBar().showMessage(f'Head exploration behavior from frame {self.cur}: go to the last frame of the '
                                          'stretch and press the button (or H) again. Esc cancels.')
             return
         a, b = sorted((self.search_start, int(self.cur)))
         self.search_start = None
         self.search_bouts.append([a, b])
-        self._search_changed(f'Head searching marked at frames {a}–{b} ({(b - a + 1) / self.tr.fps:.1f} s)')
+        self._search_changed(f'Head exploration behavior marked at frames {a}–{b} ({(b - a + 1) / self.tr.fps:.1f} s)')
 
     def remove_search(self):
         if self.tr is None:
             return
         hit = [r for r in self.search_bouts if r[0] <= self.cur <= r[1]]
         if not hit:
-            self.statusBar().showMessage('The current frame is not in a head-searching stretch '
+            self.statusBar().showMessage('The current frame is not in a head-exploration stretch '
                                          '(the orange bands on the plots).', 6000)
             return
         self.search_bouts = [r for r in self.search_bouts if r not in hit]
-        self._search_changed(f'Frames {hit[0][0]}–{hit[0][1]} are no longer head searching')
+        self._search_changed(f'Frames {hit[0][0]}–{hit[0][1]} are no longer head exploration behavior')
 
     def detect_search_dialog(self, _=None):
         if self.tr is None or self.M is None:
             return
         p = self.search_params
         d = QtWidgets.QDialog(self)
-        d.setWindowTitle('Find head searching')
+        d.setWindowTitle('Find head exploration behavior')
         fl = QtWidgets.QFormLayout(d)
-        info = QtWidgets.QLabel('Head searching = the rear half of the body lies (almost) still while the head '
+        info = QtWidgets.QLabel('Head exploration behavior = the rear half of the body lies (almost) still while the head '
                                 'tip moves about. Both are measured in body lengths per second, over about 2 s.')
         info.setWordWrap(True)
         fl.addRow(info)
@@ -2821,7 +2836,7 @@ class MainWindow(QtWidgets.QMainWindow):
                                   min_s=sp_min.value(), gap_s=sp_gap.value())
         self._detect_search()
         self.search_edited = False
-        self._search_changed(f'Head searching found again: {len(self.search_bouts)} stretches', edited=False)
+        self._search_changed(f'Head exploration behavior found again: {len(self.search_bouts)} stretches', edited=False)
 
     def _search_region_moved(self, item):
         k = self.search_items.index(item) if item in self.search_items else -1
@@ -2834,20 +2849,20 @@ class MainWindow(QtWidgets.QMainWindow):
         if [a, b] == self.search_bouts[k]:
             return
         self.search_bouts[k] = [a, b]
-        msg = f'Head searching now frames {a}–{b} ({(b - a + 1) / fps:.1f} s)'
+        msg = f'Head exploration behavior now frames {a}–{b} ({(b - a + 1) / fps:.1f} s)'
         QtCore.QTimer.singleShot(0, lambda: self._search_changed(msg))   # not while the item is being dragged
 
     def _update_search_ui(self, redraw=True):
         fps = self.tr.fps if self.tr is not None else 1.0
         if self.search_start is None:
-            self.b_srch.setText('Head searching from this frame…')
+            self.b_srch.setText('Head exploration from this frame…')
         else:
             self.b_srch.setText(f'…to this frame (from {self.search_start})')
         n = len(self.search_bouts)
         tot = sum(b - a + 1 for a, b in self.search_bouts) / fps
         dur = (np.isfinite(self.tr.CL[:, 0, 0]).sum() / fps) if self.tr is not None else 0
-        self.lbl_srch.setText('Head searching: none found' if n == 0 else
-                              f'Head searching: {n} stretch{"es" if n > 1 else ""}, {tot:.1f} s'
+        self.lbl_srch.setText('Head exploration behavior: none found' if n == 0 else
+                              f'Head exploration behavior: {n} stretch{"es" if n > 1 else ""}, {tot:.1f} s'
                               + (f' ({100 * tot / dur:.0f} % of the tracked time)' if dur else '')
                               + (' · changed by hand' if self.search_edited else ' · found automatically'))
         p = self.plots['search']
@@ -2878,6 +2893,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         rows = MX.summarize(self.M, self._sel(), self.tr.fps, self._excluded(), self._manual())
         rows += MX.search_rows(self.search_bouts, self._sel() & ~self._manual(), self.M['valid'], self.tr.fps)
+        rows += MX.locomotion_rows(self.M, self._sel() & ~self._manual(), self.tr.fps, self.res_tab.loco_params())
         rows += self.res_tab.ring_rows(self.M, self._sel() & ~self._manual())
         if self.val_res is not None:
             rows = rows + self.val_rows
@@ -2928,7 +2944,8 @@ class MainWindow(QtWidgets.QMainWindow):
                               search_edited=bool(self.search_edited),
                               search_params=json.dumps(self.search_params),
                               rings=self.res_tab.spin_rings.value(),
-                              rings_equal=self.res_tab.chk_equal.isChecked()))
+                              rings_equal=self.res_tab.chk_equal.isChecked(),
+                              loco_params=json.dumps(self.res_tab.loco_params())))
         self.project_fn = fn
         self.statusBar().showMessage(f'Saved {fn}', 5000)
 
@@ -2958,13 +2975,15 @@ class MainWindow(QtWidgets.QMainWindow):
             unit = units.get(c, f'{u}_s' if 'speed' in c else '')
             hdr.append(f'{c}_{unit}' if unit else c)
         hdr += ['fit_coverage', 'headtail_pattern_margin']
-        # head searching and where in the dish
+        # head exploration and where in the dish
         nr, eq = self.res_tab.spin_rings.value(), self.res_tab.chk_equal.isChecked()
         r = M.get('dish_r', np.full(tr.nfr, np.nan))
         ring = np.clip(np.searchsorted(MX.ring_edges(nr, eq), r, side='right'), 1, nr).astype(float)
         ring[~np.isfinite(r)] = np.nan
-        cols += [M.get('search', np.zeros(tr.nfr, bool))[fr].astype(float), r[fr], ring[fr]]
-        hdr += ['head_searching', 'dist_from_dish_centre_frac', f'ring_of_{nr}']
+        lp = self.res_tab.loco_params()
+        cols += [M.get('search', np.zeros(tr.nfr, bool))[fr].astype(float), r[fr], ring[fr],
+                 np.where(np.isfinite(r), (r < lp['centre_frac']).astype(float), np.nan)[fr]]
+        hdr += ['head_exploration', 'dist_from_dish_centre_frac', f'ring_of_{nr}', 'in_central_area']
         np.savetxt(fn, np.column_stack(cols), delimiter=',', header=','.join(hdr), comments='',
                    fmt='%.4g')
         self.statusBar().showMessage(f'Exported {len(fr)} frames to {fn}', 6000)
@@ -3356,8 +3375,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 ('Left out by hand', f'{sum(b - a + 1 for a, b in self.excl_ranges) / self.tr.fps:.2f}', 's')]
         rows += MX.summarize(self.M, self._sel(), self.tr.fps, self._excluded(), self._manual())
         rows += MX.search_rows(self.search_bouts, self._sel() & ~self._manual(), self.M['valid'], self.tr.fps)
-        rows += [('Head searching stretches', '; '.join(f'{a / self.tr.fps:.1f}-{(b + 1) / self.tr.fps:.1f}'
+        rows += [('Head exploration behavior stretches', '; '.join(f'{a / self.tr.fps:.1f}-{(b + 1) / self.tr.fps:.1f}'
                                                          for a, b in self.search_bouts), 's')]
+        rows += MX.locomotion_rows(self.M, self._sel() & ~self._manual(), self.tr.fps, self.res_tab.loco_params())
         rows += self.res_tab.ring_rows(self.M, self._sel() & ~self._manual())
         if self.val_res is not None:
             rows += self.val_rows
@@ -3482,6 +3502,9 @@ def main(argv=None):
             traceback.print_exc()
             return 1
         return 0
+    if '--devcheck' in argv:                  # compare the GPU (MPS / CUDA) with the CPU for WormNet
+        from wormnet.devcheck import main as dc_main
+        return dc_main(argv[argv.index('--devcheck') + 1:])
     if '--train' in argv:                     # used by "Train the network on this computer"
         rest = argv[argv.index('--train') + 1:]
         if '--trainlog' in rest:
@@ -3515,6 +3538,9 @@ def main(argv=None):
     w.show()
     if splash is not None:
         QtCore.QTimer.singleShot(1400, splash.close)
+    from .updater import check_disabled
+    if not check_disabled(argv):              # in the background, a little after the start
+        QtCore.QTimer.singleShot(2500, lambda: w.updater.check())
     args = [a for a in argv if not a.startswith('--')]
     if args and os.path.exists(args[0]) and args[0].endswith('.npz'):
         w._load_project_file(args[0])

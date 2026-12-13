@@ -3,6 +3,9 @@ build/
 dist/
 release/
 __pycache__/
+# kept by "Update now" when running from source
+wormtrack.previous/
+wormnet.previous/
 *.py[cod]
 *.egg-info/
 .venv/

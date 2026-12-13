@@ -41,6 +41,8 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 LicenseFile=..\..\LICENSE
+; an update closes the running Wriggle first (Wriggle also closes itself before starting it)
+CloseApplications=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -57,7 +59,8 @@ Name: "{group}\Uninstall {#AppTitle}"; Filename: "{uninstallexe}"
 Name: "{userdesktop}\{#AppTitle}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppTitle}}"; Flags: nowait postinstall skipifsilent
+; no skipifsilent: after a silent update (started by Wriggle's "Update now") Wriggle starts again by itself
+Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppTitle}}"; Flags: nowait postinstall
 
 [InstallDelete]
 ; remove files of an older version before copying the new one

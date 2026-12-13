@@ -15,7 +15,8 @@ if __name__ == '__main__':
     hold = [(x, t, P, pk.Rw) for x, t, P in pk.holdout()]
     if not hold:
         sys.exit('this pack has no held-out labelled frames (label frames in Wriggle, then run wormnet.prepare)')
-    dev = 'cuda' if torch.cuda.is_available() else ('mps' if torch.backends.mps.is_available() else 'cpu')
+    from .devcheck import pick_device
+    dev = pick_device(log=print)
     print(f'{len(hold)} held-out frames')
     for fn in sys.argv[2:]:
         ck = torch.load(fn, map_location=dev, weights_only=True)

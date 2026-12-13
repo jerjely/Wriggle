@@ -24,10 +24,12 @@ def main():
     ap.add_argument('--preview', default='')
     ap.add_argument('--batch', type=int, default=16)
     a = ap.parse_args()
-    dev = 'cuda' if torch.cuda.is_available() else ('mps' if torch.backends.mps.is_available() else 'cpu')
-    ck = torch.load(a.weights, map_location=dev)
+    from .devcheck import pick_device
+    ck = torch.load(a.weights, map_location='cpu')
     meta = ck['meta']; scale, crop = int(meta['scale']), int(meta['crop'])
-    net = WormNet(int(meta['base'])).to(dev); net.load_state_dict(ck['state']); net.eval()
+    net = WormNet(int(meta['base'])); net.load_state_dict(ck['state']); net.eval()
+    dev = pick_device(net, log=print)
+    net.to(dev)
     src = D.Source(a.project, a.video, scale)
     tr = src.tr
     prev = [int(x) for x in a.preview.split(',') if x]

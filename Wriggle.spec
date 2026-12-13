@@ -13,7 +13,7 @@ VERSION = re.search(r'__version__\s*=\s*"([^"]+)"',
                     open(os.path.join(ROOT, "wormtrack", "_version.py")).read()).group(1)
 NUM_VERSION = re.match(r"\d+(\.\d+){0,2}", VERSION).group(0) if re.match(r"\d", VERSION) else "0.0.0"
 
-hidden = ["wormtrack.selftest", "wormtrack.demo", "wormtrack.export", "wormtrack.cli", "wormnet.model", "wormnet.data", "wormnet.train",
+hidden = ["wormtrack.selftest", "wormtrack.demo", "wormtrack.export", "wormtrack.cli", "wormnet.model", "wormnet.data", "wormnet.train", "wormnet.devcheck", "wormtrack.batch", "wormtrack.updater", "certifi",
           "skimage.morphology", "skimage.measure", "scipy.ndimage", "scipy.optimize", "scipy.interpolate",
           "scipy.stats", "scipy.special"]
 hidden += collect_submodules("pyqtgraph", filter=lambda n: "examples" not in n and "jupyter" not in n

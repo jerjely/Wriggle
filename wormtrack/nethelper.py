@@ -15,29 +15,27 @@ class NetHelper:
         whether a tip looks like a head or a tail when it has an opinion."""
         import torch
         from wormnet.model import WormNet
+        from wormnet.devcheck import pick_device
         self.torch = torch
-        self.dev = 'cuda' if torch.cuda.is_available() else (
-            'mps' if torch.backends.mps.is_available() else 'cpu')
         files = [weights] if isinstance(weights, str) else sorted(weights)
         self.nets = []
         for fn in files:
-            ck = torch.load(fn, map_location=self.dev, weights_only=True)
-            net = WormNet(int(ck['meta']['base'])).to(self.dev)
+            ck = torch.load(fn, map_location='cpu', weights_only=True)
+            net = WormNet(int(ck['meta']['base']))
             net.load_state_dict(ck['state'])
             net.eval()
             self.nets.append(net)
             self.meta = ck['meta']
         self.scale = int(self.meta['scale'])            # network resolution = full / scale
         self.path = files
-        if self.dev != 'cpu':                 # an older PyTorch may lack an operation on this device
-            try:
-                with torch.no_grad():
-                    for net in self.nets:
-                        net(torch.zeros(1, 1, 64, 64, device=self.dev))
-            except Exception:
-                self.dev = 'cpu'
-                for net in self.nets:
-                    net.to('cpu')
+        # the GPU only if it gives the same results as the CPU with these very networks
+        # (PyTorch's Apple MPS has given wrong numbers without an error for some layers)
+        self.dev = 'cpu'
+        devs = {pick_device(net) for net in self.nets}
+        if devs and 'cpu' not in devs:
+            self.dev = devs.pop()
+        for net in self.nets:
+            net.to(self.dev)
         self.min_conf = 0.25      # tip candidates below this are ignored
         self.reach = 8            # tracker px beyond the outline within which network evidence counts
 

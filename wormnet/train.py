@@ -139,7 +139,9 @@ def main():
     ap.add_argument('--out', default='wormnet.pt')
     ap.add_argument('--resume', default=None, help='continue from an existing network')
     a = ap.parse_args()
-    dev = 'cuda' if torch.cuda.is_available() else ('mps' if torch.backends.mps.is_available() else 'cpu')
+    from .devcheck import pick_device
+    # the GPU only if its results (forward pass and weight gradients) match the CPU's
+    dev = pick_device(training=True, log=lambda m: print(m, flush=True))
     print('device:', dev, flush=True)
     packs = [D.Pack(f) for f in a.packs]
     hold = [(x, t, P, pk.Rw) for pk in packs for x, t, P in pk.holdout()]

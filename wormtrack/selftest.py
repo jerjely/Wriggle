@@ -158,7 +158,7 @@ def _measure(ctx, log):
     bouts = MX.search_bouts(tr.CL, tr.fps, M['head_hidden'])
     for a, b in bouts:
         assert 0 <= a <= b < tr.nfr
-    note += f'; dish: median {100 * np.nanmedian(r):.0f} % of the radius; head searching {len(bouts)} stretch(es)'
+    note += f'; dish: median {100 * np.nanmedian(r):.0f} % of the radius; head exploration {len(bouts)} stretch(es)'
     ctx.update(M=M, pxmm=pxmm)
     return note
 

@@ -168,6 +168,7 @@ def compute(CL, fps, px_per_mm=None, width_px=72.0, smooth_s=0.2, ES=None, NC=No
                                          M[f'{nm}_hidden'])
     M['valid'] = np.isfinite(CL[:, 0, 0])
     M['unit'] = 'mm' if px_per_mm else 'px'
+    M['k'] = k                                           # px per unit
     # activity: % of the body outline that was not body one second earlier (from the outline
     # alone, so it does not depend on the fitted line or on the tips)
     M['activity'] = (100.0 * np.asarray(AC, float) if AC is not None and len(AC) == len(CL)
@@ -406,7 +407,7 @@ def ring_occupancy(rfrac, sel, n=5, equal_area=False):
     return 100.0 * np.bincount(idx, minlength=n) / len(r), len(r)
 
 
-# ---- head searching: the body lies still while the head moves about ------------------------
+# ---- head exploration behavior: the body lies still while the head moves about ------------------------
 SEARCH_DEFAULTS = dict(rear_max=0.04, head_min=0.04, min_s=3.0, gap_s=1.5)
 
 
@@ -440,7 +441,7 @@ def search_signals(CL, fps, head_hidden=None):
 
 
 def search_bouts(CL, fps, head_hidden=None, rear_max=0.04, head_min=0.04, min_s=3.0, gap_s=1.5):
-    """Stretches of head searching: the rear half of the body moves less than rear_max body
+    """Stretches of head exploration behavior: the rear half of the body moves less than rear_max body
     lengths per second while the head tip covers more than head_min body lengths per second.
     Stretches closer than gap_s are joined; shorter than min_s are dropped.
     Returns a list of (first frame, last frame)."""
@@ -465,7 +466,7 @@ def bouts_mask(bouts, n):
 
 
 def search_rows(bouts, sel, valid, fps):
-    """Summary rows for head searching within the selected frames."""
+    """Summary rows for head exploration within the selected frames."""
     s = sel & valid
     n = int(s.sum())
     if not n:
@@ -473,8 +474,128 @@ def search_rows(bouts, sel, valid, fps):
     m = bouts_mask(bouts, len(sel)) & s
     inside = [(a, b) for a, b in np.asarray(bouts, int).reshape(-1, 2) if s[a:b + 1].any()]
     durs = [m[a:b + 1].sum() / fps for a, b in inside]
-    rows = [('Head searching', f'{100 * m.sum() / n:.1f}', '% of time'),
-            ('Head searching, bouts', f'{len(inside)}', f'{len(inside) / (n / fps) * 60:.2f} per min')]
+    rows = [('Head exploration behavior', f'{100 * m.sum() / n:.1f}', '% of time'),
+            ('Head exploration behavior, bouts', f'{len(inside)}', f'{len(inside) / (n / fps) * 60:.2f} per min')]
     if durs:
-        rows.append(('Head searching, bout length, median', f'{np.median(durs):.1f}', 's'))
+        rows.append(('Head exploration behavior, bout length, median', f'{np.median(durs):.1f}', 's'))
+    return rows
+
+
+# ---- locomotion endpoints from the path of the body centre ----------------------------------
+# As in zebrafish behaviour studies (e.g. Audira et al. 2022, Biology 11:969, Table A1 and
+# sections 2.4-2.5): the path is sampled at a fixed interval, and speed, turning, meandering,
+# thigmotaxis, the time in a central area, a correlation-type fractal dimension and a turning
+# entropy are taken from it. Speeds are in body lengths per second for the thresholds, so the
+# same settings suit any magnification.
+LOCO_DEFAULTS = dict(dt=1.0, freeze_below=0.005, rapid_above=0.05, centre_frac=0.5)
+
+
+def path_samples(M, sa, fps, dt=1.0):
+    """Body-centre positions (unit of M) every dt seconds within the selected frames; a
+    position in a frame left out breaks the path there (NaN)."""
+    step = max(1, int(round(dt * fps)))
+    idx = np.flatnonzero(sa)
+    if len(idx) < 2 * step:
+        return np.zeros((0, 2)), np.zeros(0, int)
+    fr = np.arange(idx[0], idx[-1] + 1, step)
+    P = np.c_[M['centre_x'][fr], M['centre_y'][fr]].astype(float)
+    P[~sa[fr]] = np.nan
+    return P, fr
+
+
+def locomotion(M, sa, fps, p=None):
+    """Endpoints from the path of the body centre within the selected frames:
+    avg_speed       distance moved (as in "Distance moved") / time, unit/s
+    freezing, moving, rapid  % of the sampled intervals with a speed below freeze_below,
+                    between, and above rapid_above (body lengths per second)
+    ang_vel         mean change of the direction of movement, °/s, between successive
+                    intervals in which the animal moved (not freezing): the direction of a
+                    still animal is only noise
+    meandering      total turning / distance moved over those intervals, °/unit
+    thigmotaxis     mean distance of the body centre from the dish centre, unit and % of the
+                    floor radius
+    centre_time     % of time in the central area (radius centre_frac of the floor radius)
+    fractal_dim     correlation-type dimension of the step lengths: the slope of log C(r) against
+                    log r, C(r) = share of steps longer than r, over small r (Audira et al. 2022)
+    entropy         H(2) of the turning angles: share of turns above / below 90° (bits, 0-1)"""
+    p = dict(LOCO_DEFAULTS, **(p or {}))
+    out = {}
+    unit = M.get('unit', 'px')
+    sa = np.asarray(sa, bool) & np.isfinite(M['centre_x'])
+    n = int(sa.sum())
+    if n < 2 * fps:
+        return out
+    L = np.nanmedian(M['length']) if np.isfinite(M['length']).any() else np.nan
+    dist, _ = distance_in(M, sa)
+    out['avg_speed'] = dist / (n / fps) if np.isfinite(dist) else np.nan
+    P, fr = path_samples(M, sa, fps, p['dt'])
+    if len(P) >= 3 and np.isfinite(L) and L > 0:
+        d = np.linalg.norm(np.diff(P, axis=0), axis=1)          # step lengths, unit
+        ok = np.isfinite(d)
+        v = d / p['dt'] / L                                       # body lengths per second
+        if ok.any():
+            out['freezing'] = 100.0 * float(np.mean(v[ok] < p['freeze_below']))
+            out['rapid'] = 100.0 * float(np.mean(v[ok] > p['rapid_above']))
+            out['moving'] = 100.0 - out['freezing'] - out['rapid']
+        # direction of each step; turning between successive moving steps
+        mv = ok & (v >= p['freeze_below'])
+        V = np.diff(P, axis=0)
+        th = np.arctan2(V[:, 1], V[:, 0])
+        both = mv[1:] & mv[:-1]
+        turn = np.abs(np.angle(np.exp(1j * (th[1:] - th[:-1]))))[both]    # radians, 0..pi
+        if len(turn):
+            out['ang_vel'] = float(np.degrees(turn).mean() / p['dt'])
+            dd = d[1:][both]
+            out['meandering'] = float(np.degrees(turn).sum() / dd.sum()) if dd.sum() > 0 else np.nan
+            m1 = int((turn > np.pi / 2).sum())
+            q = np.array([m1, len(turn) - m1], float) / len(turn)
+            q = q[q > 0]
+            out['entropy'] = float(-(q * np.log2(q)).sum())
+        dpos = d[ok & (d > 0)]
+        if len(dpos) >= 10:
+            # small r: from the 5th to the 50th percentile of the step lengths
+            r = np.logspace(np.log10(np.percentile(dpos, 5)), np.log10(np.percentile(dpos, 50)), 12)
+            C = np.array([np.mean(dpos > x) for x in r])
+            g = C > 0
+            if g.sum() >= 3 and np.ptp(np.log(r[g])) > 0:
+                out['fractal_dim'] = float(abs(np.polyfit(np.log(r[g]), np.log(C[g]), 1)[0]))
+    # where in the dish
+    r = M.get('dish_r')
+    c = M.get('dish_c')
+    if r is not None and c is not None:
+        rr = np.asarray(r, float)[sa]
+        good = np.isfinite(rr)
+        if good.any():
+            dx = M['centre_x'][sa] - c[0]
+            dy = M['centre_y'][sa] - c[1]
+            dc = np.hypot(dx, dy)[good]
+            out['thigmotaxis'] = float(np.mean(dc))
+            out['thigmotaxis_pct'] = 100.0 * float(np.mean(np.minimum(rr[good], 1.0)))
+            out['centre_time'] = 100.0 * float(np.mean(rr[good] < p['centre_frac']))
+    out['unit'] = unit
+    return out
+
+
+def locomotion_rows(M, sa, fps, p=None):
+    p = dict(LOCO_DEFAULTS, **(p or {}))
+    o = locomotion(M, sa, fps, p)
+    if not o:
+        return []
+    u = o['unit']
+    f = lambda k, fmt='{:.2f}': fmt.format(o[k]) if k in o and np.isfinite(o[k]) else '–'
+    rows = [('Average speed (distance moved / time)', f('avg_speed', '{:.3f}'), f'{u}/s')]
+    if 'freezing' in o:
+        rows += [(f'Freezing time movement ratio (centre slower than {p["freeze_below"]:g} body lengths/s)',
+                  f('freezing', '{:.1f}'), f'% of {p["dt"]:g}-s intervals'),
+                 ('Movement time ratio (between)', f('moving', '{:.1f}'), '% of intervals'),
+                 (f'Rapid movement time ratio (faster than {p["rapid_above"]:g} body lengths/s)',
+                  f('rapid', '{:.1f}'), '% of intervals')]
+    rows += [('Average angular velocity (while moving)', f('ang_vel', '{:.1f}'), '°/s'),
+             ('Meandering (while moving)', f('meandering', '{:.2f}'), f'°/{u}'),
+             ('Thigmotaxis: mean distance from the dish centre', f('thigmotaxis', '{:.2f}'), u),
+             ('Thigmotaxis: mean distance from the dish centre', f('thigmotaxis_pct', '{:.0f}'), '% of the radius'),
+             (f'Time in the central area (inner {100 * p["centre_frac"]:.0f} % of the radius)',
+              f('centre_time', '{:.1f}'), '% of time'),
+             ('Fractal dimension (step lengths)', f('fractal_dim', '{:.3f}'), ''),
+             ('Entropy of turning (H2)', f('entropy', '{:.3f}'), 'bits')]
     return rows

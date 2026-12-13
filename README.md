@@ -122,12 +122,12 @@ macOS: the first time, right-click `start.command` → Open. For an NVIDIA card,
     Rows of the same group stay together. In the Groups list under the plot, drag a group (or
     use ▲▼) to change the order of the table, the plot and the CSV; double-click it (or
     "Colour…") to change its colour. "Save list…" keeps the order and the colours.
-11. **Head searching.** Some animals lie still while only the head moves about, searching. Wriggle
+11. **Head exploration behavior.** Some animals lie still while only the head moves about, exploring. Wriggle
     finds these stretches by itself: the rear half of the body moves less than 0.04 body lengths
     per second while the head tip covers more than 0.04 body lengths per second (both over about
     2 s; stretches shorter than 3 s are dropped, gaps under 1.5 s are joined). They are the orange
-    bands on the "Head searching" strip of the plots, and "head searching" shows on the video
-    while you play it. Drag the edges of a band to change a stretch; add one with "Head searching
+    bands on the "Head exploration behavior" strip of the plots, and "head exploration behavior" shows on the video
+    while you play it. Drag the edges of a band to change a stretch; add one with "Head exploration behavior
     from this frame…" (or H, then H again at its last frame), remove one with "Remove the stretch
     here". "Find again…" (group 5) finds them again with settings you can change (it replaces
     changes made by hand). The share of time, the number of bouts and their length go into the
@@ -140,7 +140,26 @@ macOS: the first time, right-click `start.command` → Open. For an NVIDIA card,
     100 = the wall); Compare has the distance and the time in the centre and the outer ring.
     The dish is the one Wriggle detects (the dashed circle, "Show detected dish rim"), and its
     floor is taken to end at the inner wall line.
-13. **Batch: a folder of videos.** "Batch: a folder of videos…" (group 1) lists every video in a
+13. **Locomotion endpoints** (as used in zebrafish and earthworm behaviour studies, e.g. Audira et
+    al. 2022, Biology 11:969, Table A1). From the path of the body centre, sampled every 1 s
+    (settable in the Results tab):
+    - *Average speed*: distance moved / time.
+    - *Freezing / movement / rapid movement time ratio*: % of the 1-s intervals in which the body
+      centre moved slower than 0.005 body lengths/s, between, and faster than 0.05 body lengths/s
+      (both settable; body lengths, so the settings suit any magnification).
+    - *Average angular velocity* (°/s) and *meandering* (°/unit of distance): the change of the
+      direction of movement between successive intervals, only while the animal moves (the
+      direction of a still animal is noise).
+    - *Thigmotaxis*: mean distance of the body centre from the dish centre (unit and % of radius).
+    - *Time in the central area*: % of time within a circle around the dish centre (default 50 %
+      of the floor radius, settable; drawn dashed on the map).
+    - *Fractal dimension*: following Audira et al. (section 2.4) literally: C(r) = share of steps
+      longer than r, the slope of log C(r) against log r over small r (the 5th to 50th percentile
+      of the step lengths), given as its absolute value.
+    - *Entropy of turning* H(2): from the share of turns above and below 90° (bits, 0-1).
+    For a slow animal like a worm, angular velocity, meandering and entropy depend strongly on
+    the sampling interval and the freezing threshold: use the same settings for every group.
+14. **Batch: a folder of videos.** "Batch: a folder of videos…" (group 1) lists every video in a
     folder (sub-folders too) and opens the first one. Scrub to an early frame where the worm is
     clear, "Draw the body here", draw it head to tail, press Enter, then "Track this one in the
     background, open the next". The video is tracked from that frame to the end in the
@@ -239,6 +258,46 @@ still decides which tip is the head (your click, continuity, food pattern). To a
 an existing project, go to a frame with a good fit and press "Track from current frame".
 Without a GPU, tracking with the network is slower (roughly 1.5-2 frames/s on two CPU cores).
 
+## Updating
+Wriggle checks GitHub for a newer release in the background a few seconds after it starts
+(offline, or if anything goes wrong, it says nothing). The version in the top-right corner
+(e.g. `v1.5.0`) turns into `v1.5.0 · ⬆ 1.6.0 available` when there is one, and a small window
+offers **Update now**, **Later** or **Skip this version** (a skipped version is not offered again
+at start-up; the corner still shows it). Click the version at any time to check again.
+
+**Update now** downloads the installer for this computer (Windows: the setup .exe; Mac: the .pkg for
+Apple silicon or Intel) with a progress bar, closes Wriggle the normal way (the open project is
+saved; a running batch, split tracking or training asks first, and cancelling the close cancels
+the update) and then
+- Windows: runs the installer silently; Wriggle starts again by itself when it is done;
+- Mac: opens the Installer: click through it, then open Wriggle again;
+- running from the Python source (`start.command` / `start.bat`): downloads the new source, checks
+  that it compiles and has the new version, keeps the old packages as `wormtrack.previous` /
+  `wormnet.previous`, puts the new ones in place and restarts Wriggle with the same arguments. A
+  git clone is not changed: pull it instead (GitHub Desktop). If the new version needs other
+  Python packages, Wriggle says so: run `install.command` / `install.bat` again.
+
+Projects, networks, training packs and settings live next to your videos and in the `Wriggle`
+folder in your home folder, not in the program folder, so updates leave them alone. Set
+`WRIGGLE_NO_UPDATE_CHECK=1` to turn the check off. Linux builds get a Download button that opens
+the release page.
+
+## Graphics processor (Apple MPS / NVIDIA CUDA): checked against the CPU
+PyTorch's Apple-silicon backend (MPS) has been seen to give wrong numbers without any error for
+some layers (3D convolutions in PyTorch 2.15). WormNet uses only 2D layers (Conv2d, BatchNorm2d,
+ReLU, max-pooling, bilinear upsampling), but Wriggle does not take that on trust: before it runs
+or trains the network on a graphics processor, it runs the network on both the GPU and the CPU
+and compares every layer (for training also every weight gradient). If anything differs by more
+than 1e-3 (relative), it uses the CPU and says so. Set `WRIGGLE_DEVICE=cpu` to force the CPU.
+
+Full test by hand (each layer, each gradient, and a 60-step training on both devices):
+`.venv/bin/python tools/mps_check.py` from the Wriggle folder, or
+`/Applications/Wriggle.app/Contents/MacOS/Wriggle --devcheck` for the installed app.
+
+On macOS Wriggle also sets `KMP_DUPLICATE_LIB_OK=TRUE` (unless you set it yourself) before
+PyTorch loads: pip's PyTorch brings its own OpenMP library, and next to conda's this otherwise
+stops the program with "OMP: Error #15".
+
 ## Tracking without the window, and on several cores
 
 **In the app:** "Re-track on all cores…" (group 3) tracks the whole video again in pieces that run side by side on as many processor cores as you allow, with the network that is loaded. It needs a video that is already tracked to the end (a rough first track is enough). Finished pieces are kept, so after "Stop" the button continues with the rest, unless the project or the network has changed in between. At the end head and tail are set from your hand-checked frames, the project is saved, and the project as it was is kept as `…before_retrack.npz`. This is what part 3 of the Colab notebook does; on a computer with 6–8 cores expect roughly half an hour for a 5-minute video.
@@ -272,9 +331,10 @@ Without `--networks`, every `wormnet*.pt` in the current folder is used. `--jobs
 | centroid_speed | speed of the body centre |
 | head_hidden / tail_hidden | 1 = the tip is not seen (not a free tip of the silhouette and not found by the network); its position is then only where the model stopped, so it is left out of the summary medians |
 | sweeps/min | head or tail swings larger than 20° |
-| head_searching | 1 = the frame is in a stretch of head searching (body still, head moving; found automatically, can be changed by hand) |
+| head_exploration | 1 = the frame is in a stretch of head exploration (body still, head moving; found automatically, can be changed by hand) |
 | dist_from_dish_centre_frac | distance of the body centre from the dish centre: 0 = centre, 1 = the inner wall (beyond 1 = on the wall) |
 | ring_of_N | which of the N rings the body centre is in (1 = centre) |
+| in_central_area | 1 = the body centre is in the central area |
 
 Speeds are smoothed over 0.2 s (positions), plots over 0.5 s.
 

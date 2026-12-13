@@ -27,8 +27,19 @@ KEYS = [
     ('tail_angle', '|Tail angle|, median', 'deg'),
     ('head_sweeps', 'Head sweeps (>20°)', '/min'),
     ('tail_sweeps', 'Tail sweeps (>20°)', '/min'),
-    ('searching', 'Head searching', '%'),
-    ('search_rate', 'Head searching, bouts', '/min'),
+    ('avg_speed', 'Average speed', 'unit/s'),
+    ('freezing', 'Freezing time movement ratio', '%'),
+    ('moving', 'Movement time ratio', '%'),
+    ('rapid', 'Rapid movement time ratio', '%'),
+    ('ang_vel', 'Average angular velocity', '°/s'),
+    ('meandering', 'Meandering', '°/unit'),
+    ('thigmotaxis', 'Thigmotaxis (mean distance from the dish centre)', 'unit'),
+    ('thigmotaxis_pct', 'Thigmotaxis (mean distance from the dish centre)', '% of radius'),
+    ('centre_time', 'Time in the central area', '%'),
+    ('fractal_dim', 'Fractal dimension', ''),
+    ('entropy', 'Entropy of turning (H2)', 'bits'),
+    ('searching', 'Head exploration behavior', '%'),
+    ('search_rate', 'Head exploration behavior, bouts', '/min'),
     ('centre_dist', 'Distance from the dish centre, median', '% of radius'),
     ('ring_inner', 'Time in the centre ring', '%'),
     ('ring_outer', 'Time in the outer ring', '%'),
@@ -37,7 +48,8 @@ LABEL = {k: l for k, l, _ in KEYS}
 
 
 def unit_of(kind, u):
-    return {'len': u, 'speed': f'{u}/s', 'len/min': f'{u}/min'}.get(kind, kind)
+    return {'len': u, 'speed': f'{u}/s', 'len/min': f'{u}/min', 'unit/s': f'{u}/s', 'unit': u,
+            '°/unit': f'°/{u}'}.get(kind, kind)
 
 
 def _med(x, m):
@@ -74,7 +86,7 @@ def key_values(M, sel, fps, exclude=None, manual=None):
     v['distance'] = dist
     v['distance_rate'] = dist / (sa.sum() / fps) * 60 if sa.sum() > fps else np.nan
     v['frames'] = n
-    # head searching and where in the dish: like activity, these need no tips
+    # head exploration and where in the dish: like activity, these need no tips
     ns = int(sa.sum())
     srch = M.get('search')
     if srch is not None and ns:
@@ -93,6 +105,10 @@ def key_values(M, sel, fps, exclude=None, manual=None):
         v['ring_inner'], v['ring_outer'] = (float(occ[0]), float(occ[-1])) if k else (np.nan, np.nan)
     else:
         v['centre_dist'] = v['ring_inner'] = v['ring_outer'] = np.nan
+    lo = MX.locomotion(M, sa, fps, M.get('loco'))
+    for k in ('avg_speed', 'freezing', 'moving', 'rapid', 'ang_vel', 'meandering', 'thigmotaxis',
+              'thigmotaxis_pct', 'centre_time', 'fractal_dim', 'entropy'):
+        v[k] = float(lo.get(k, np.nan))
     return v
 
 
@@ -117,6 +133,14 @@ def load_light(fn):
         M['dish_r'] = MX.dish_radius_fraction(P, D['circle'], wall if np.all(np.isfinite(wall)) else None)
         M['rings'] = (int(D['rings']) if 'rings' in D.files else 5,
                       bool(D['rings_equal']) if 'rings_equal' in D.files else False)
+        M['dish_c'] = (4.0 * float(D['circle'][0]) / M['k'], 4.0 * float(D['circle'][1]) / M['k'])
+    lp = dict(MX.LOCO_DEFAULTS)
+    if 'loco_params' in D.files:
+        try:
+            lp.update(json.loads(str(D['loco_params'])))
+        except Exception:
+            pass
+    M['loco'] = lp
     if 'search_bouts' in D.files:
         bouts = np.asarray(D['search_bouts'], int).reshape(-1, 2)
     else:
@@ -161,7 +185,8 @@ class ResultsTab(QtWidgets.QWidget):
             ('compactness', 'Compactness', '0-1', 'all'), ('coiling', 'Coiling', 'turns', 'all'),
             ('head_speed', 'Head speed', 'speed', 'head'), ('tail_speed', 'Tail speed', 'speed', 'tail'),
             ('head_angle', 'Head angle', 'deg', 'head'), ('tail_angle', 'Tail angle', 'deg', 'tail')]
-    BINS = ['distance', 'activity', 'active', 'searching', 'centre_dist', 'ring_outer', 'length', 'straightness',
+    BINS = ['distance', 'avg_speed', 'activity', 'active', 'freezing', 'moving', 'ang_vel', 'meandering', 'searching',
+            'thigmotaxis_pct', 'centre_time', 'centre_dist', 'ring_outer', 'length', 'straightness',
             'compactness', 'coiling', 'head_speed', 'tail_speed', 'centroid_speed', 'head_angle', 'head_seen', 'tail_seen']
 
     def __init__(self, win):
@@ -203,6 +228,27 @@ class ResultsTab(QtWidgets.QWidget):
         rr.addWidget(self.chk_equal)
         rr.addStretch(1)
         dl.addLayout(rr)
+        # locomotion endpoints from the path of the body centre
+        lg = QtWidgets.QGridLayout()
+        self.sp_dt = QtWidgets.QDoubleSpinBox(decimals=2, minimum=0.1, maximum=30, singleStep=0.5, suffix=' s')
+        self.sp_dt.setToolTip('The path of the body centre is sampled this often for speed classes, turning, '
+                              'meandering, fractal dimension and entropy.')
+        self.sp_frz = QtWidgets.QDoubleSpinBox(decimals=4, minimum=0.0001, maximum=1, singleStep=0.001)
+        self.sp_frz.setToolTip('Freezing: the body centre moves slower than this, in body lengths per second. '
+                               'Below it the direction of movement is not used (it would only be noise).')
+        self.sp_rap = QtWidgets.QDoubleSpinBox(decimals=3, minimum=0.001, maximum=5, singleStep=0.01)
+        self.sp_rap.setToolTip('Rapid movement: faster than this, in body lengths per second.')
+        self.sp_ctr = QtWidgets.QSpinBox(minimum=5, maximum=95, singleStep=5, suffix=' % of the radius')
+        self.sp_ctr.setToolTip('The central area: a circle around the dish centre with this share of the floor radius '
+                               '(50 % = a quarter of the floor area).')
+        for j, (t, w) in enumerate((('Path sampled every', self.sp_dt), ('Freezing below (body lengths/s)', self.sp_frz),
+                                    ('Rapid above (body lengths/s)', self.sp_rap), ('Central area: radius', self.sp_ctr))):
+            lg.addWidget(QtWidgets.QLabel(t), j, 0)
+            lg.addWidget(w, j, 1)
+        dl.addLayout(lg)
+        self.set_loco(MX.LOCO_DEFAULTS)
+        for w in (self.sp_dt, self.sp_frz, self.sp_rap, self.sp_ctr):
+            w.valueChanged.connect(self._rings_changed)
         for w in (self.spin_rings, self.chk_equal):
             (w.valueChanged if w is self.spin_rings else w.toggled).connect(self._rings_changed)
         self.dw = pg.GraphicsLayoutWidget()
@@ -301,10 +347,26 @@ class ResultsTab(QtWidgets.QWidget):
         for w in (self.spin_rings, self.chk_equal):
             w.blockSignals(False)
 
+    def loco_params(self):
+        return dict(dt=self.sp_dt.value(), freeze_below=self.sp_frz.value(), rapid_above=self.sp_rap.value(),
+                    centre_frac=self.sp_ctr.value() / 100.0)
+
+    def set_loco(self, p):
+        ws = (self.sp_dt, self.sp_frz, self.sp_rap, self.sp_ctr)
+        for w in ws:
+            w.blockSignals(True)
+        self.sp_dt.setValue(float(p['dt']))
+        self.sp_frz.setValue(float(p['freeze_below']))
+        self.sp_rap.setValue(float(p['rapid_above']))
+        self.sp_ctr.setValue(int(round(100 * float(p['centre_frac']))))
+        for w in ws:
+            w.blockSignals(False)
+
     def _rings_changed(self, *_):
         w = self.win
         if getattr(w, 'M', None) is not None and getattr(w, 'tr', None) is not None:
             w.M['rings'] = (self.spin_rings.value(), self.chk_equal.isChecked())
+            w.M['loco'] = self.loco_params()
             w._update_table()                # the summary (here and on the Tracking tab) has the rings
             w.save_project(quiet=True)
 
@@ -357,8 +419,11 @@ class ResultsTab(QtWidgets.QWidget):
             c = pg.PlotCurveItem(e * np.cos(th), e * np.sin(th),
                                  pen=pg.mkPen((255, 255, 255, 220 if j == n - 1 else 120), width=1.5 if j == n - 1 else 1))
             self.pmap.addItem(c)
+        cf = self.sp_ctr.value() / 100.0
+        self.pmap.addItem(pg.PlotCurveItem(cf * np.cos(th), cf * np.sin(th),
+                                           pen=pg.mkPen((90, 200, 255), width=1.5, style=QtCore.Qt.DashLine)))
         self.pmap.setRange(xRange=(-1.15, 1.15), yRange=(-1.15, 1.15), padding=0)
-        self.pmap.setTitle('Where the body centre was (brighter = longer)', size='9pt')
+        self.pmap.setTitle('Where the body centre was (brighter = longer); blue dashes: central area', size='9pt')
 
     def export_bins(self):
         if self.state is None:
