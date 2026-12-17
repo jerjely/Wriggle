@@ -1,6 +1,8 @@
 """Results tab (statistics of one recording) and Compare tab (several recordings)."""
 import json, os
 import numpy as np
+
+from . import groupstats as GS
 import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 from . import metrics as MX
@@ -486,7 +488,8 @@ class CompareTab(QtWidgets.QWidget):
         for text, fn in (('Add recordings…', self.add_files), ('Add folders…', self.add_folders),
                          ('Add the open recording', self.add_current),
                          ('Remove selected', self.remove_selected), ('Save list…', self.save_list),
-                         ('Load list…', self.load_list), ('Export table (CSV)…', self.export_csv)):
+                         ('Load list…', self.load_list), ('Export table (CSV)…', self.export_csv),
+                         ('Export statistics (CSV)…', self.export_stats)):
             b = QtWidgets.QPushButton(text)
             b.clicked.connect(fn)
             row.addWidget(b)
@@ -509,9 +512,21 @@ class CompareTab(QtWidgets.QWidget):
         self.cmb.currentIndexChanged.connect(self.replot)
         left.addWidget(QtWidgets.QLabel('Measure to plot'))
         left.addWidget(self.cmb)
-        self.stats = QtWidgets.QLabel('')
-        self.stats.setWordWrap(True)
-        self.stats.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        trow = QtWidgets.QHBoxLayout()
+        trow.addWidget(QtWidgets.QLabel('Test'))
+        self.cmb_test = QtWidgets.QComboBox()
+        for text, mode in (('Automatic (normality check)', 'auto'), ('Parametric', 'parametric'),
+                           ('Non-parametric', 'nonparametric')):
+            self.cmb_test.addItem(text, mode)
+        self.cmb_test.setToolTip('Automatic: parametric tests (Welch t-test; ANOVA + Tukey, or Welch ANOVA + Games–Howell) '
+                                 'when every group passes Shapiro–Wilk, otherwise Mann–Whitney or Kruskal–Wallis + Dunn (Holm).')
+        self.cmb_test.currentIndexChanged.connect(self.replot)
+        trow.addWidget(self.cmb_test, 1)
+        left.addLayout(trow)
+        self.stats = QtWidgets.QTextBrowser()      # a label clips wrapped text; this scrolls when long
+        self.stats.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.stats.setStyleSheet('QTextBrowser { background: transparent; }')
+        self.stats.setMinimumHeight(190)
         left.addWidget(self.stats)
         left.addSpacing(8)
         left.addWidget(QtWidgets.QLabel('Groups (drag or ▲▼ to reorder, double-click for colour)'))
@@ -778,33 +793,67 @@ class CompareTab(QtWidgets.QWidget):
             txt.append('<b>Some recordings are calibrated in mm and others are not: lengths and speeds are not comparable.</b>')
         rng = np.random.default_rng(0)
         data = []
+        for g in groups:
+            v = np.array([r['vals'][key] for r in self.recs if self._g(r) == g], float)
+            data.append(v[np.isfinite(v)])
+        res = GS.compare(data, groups, self.cmb_test.currentData() or 'auto')
+        param = res['family'] == 'parametric'
         for gi, g in enumerate(groups):
-            recs = [r for r in self.recs if self._g(r) == g]
-            v = np.array([r['vals'][key] for r in recs], float)
-            ok = np.isfinite(v)
-            data.append(v[ok])
+            v = data[gi]
             x = gi + rng.uniform(-0.12, 0.12, len(v))
-            self.plot.plot(x[ok], v[ok], pen=None, symbol='o', symbolSize=9, symbolBrush=pg.mkBrush(self.gcolour[g]),
+            self.plot.plot(x, v, pen=None, symbol='o', symbolSize=9, symbolBrush=pg.mkBrush(self.gcolour[g]),
                            symbolPen=pg.mkPen('k', width=0.5))
-            if ok.any():
-                m, sd = float(np.mean(v[ok])), float(np.std(v[ok], ddof=1)) if ok.sum() > 1 else 0.0
-                self.plot.plot([gi - 0.25, gi + 0.25], [m, m], pen=pg.mkPen('k', width=2))
-                if sd:
-                    self.plot.addItem(pg.ErrorBarItem(x=np.array([gi]), y=np.array([m]), height=2 * sd, beam=0.15, pen=pg.mkPen('k')))
-                txt.append(f'<span style="color:{self.gcolour[g]}">■</span> {g}: n = {int(ok.sum())}, mean {_fmt(m)}' + (f' ± {_fmt(sd)} (SD)' if ok.sum() > 1 else ''))
+            if not len(v):
+                continue
+            sm = GS._summary(v)
+            if param or res['family'] is None and len(v) < 3:
+                c, lo, hi = sm['mean'], sm['mean'] - sm['sd'], sm['mean'] + sm['sd']
+                desc = f"mean {_fmt(sm['mean'])}" + (f" ± {_fmt(sm['sd'])} (SD)" if len(v) > 1 else '')
+            else:
+                c, lo, hi = sm['median'], sm['q1'], sm['q3']
+                desc = f"median {_fmt(sm['median'])} [{_fmt(sm['q1'])}–{_fmt(sm['q3'])}] (IQR)"
+            self.plot.plot([gi - 0.25, gi + 0.25], [c, c], pen=pg.mkPen('k', width=2))
+            if hi > lo:
+                self.plot.addItem(pg.ErrorBarItem(x=np.array([gi]), y=np.array([c]), top=np.array([hi - c]),
+                                                  bottom=np.array([c - lo]), beam=0.15, pen=pg.mkPen('k')))
+            txt.append(f'<span style="color:{self.gcolour[g]}">■</span> {g}: n = {len(v)}, {desc}')
         self.plot.getAxis('bottom').setTicks([[(i, g) for i, g in enumerate(groups)]])
         self.plot.setXRange(-0.6, len(groups) - 0.4, padding=0)
-        big = [d for d in data if len(d) >= 3]
-        if len(groups) >= 2 and len(big) == len(groups):
-            from scipy import stats
-            if len(groups) == 2:
-                p = stats.mannwhitneyu(data[0], data[1], alternative='two-sided').pvalue
-                txt.append(f'Mann–Whitney U test: p = {p:.3g}')
-            else:
-                txt.append(f'Kruskal–Wallis test: p = {stats.kruskal(*data).pvalue:.3g}')
-        elif len(groups) >= 2:
-            txt.append('A test needs at least 3 recordings in every group.')
+        if len(groups) >= 2:
+            txt.append(GS.html(res))
         self.stats.setText('<br>'.join(txt))
+
+    def export_stats(self):
+        """Every measure: which test was used, the overall p and the post-hoc p values."""
+        groups = self._groups()
+        if len(groups) < 2:
+            QtWidgets.QMessageBox.information(self, 'Statistics', 'Give the recordings at least two group names first.')
+            return
+        fn, _ = QtWidgets.QFileDialog.getSaveFileName(self, 'Export statistics', 'wormtrack_statistics.csv', 'CSV (*.csv)')
+        if not fn:
+            return
+        u = self._unit()
+        mode = self.cmb_test.currentData() or 'auto'
+        q = lambda t: '"' + str(t).replace('"', "'") + '"'
+        with open(fn, 'w', encoding='utf-8') as fh:
+            fh.write(','.join(q(h) for h in ['measure', 'unit', 'choice', 'comparison', 'test', 'statistic', 'p', 'significance']
+                              + [f'{g} {c}' for g in groups for c in ('n', 'mean', 'SD', 'median', 'Q1', 'Q3')]
+                              + [f'{g} Shapiro-Wilk p' for g in groups]) + '\n')
+            for key, label, kind in KEYS:
+                data = []
+                for g in groups:
+                    v = np.array([r['vals'][key] for r in self.recs if self._g(r) == g], float)
+                    data.append(v[np.isfinite(v)])
+                res = GS.compare(data, groups, mode)
+                desc = []
+                for sm in res['groups']:
+                    desc += [sm[c] if sm else '' for c in ('n', 'mean', 'sd', 'median', 'q1', 'q3')]
+                desc += ['' if p is None else p for p in res['normal']]
+                for comp, test, stat, p in GS.rows(res):
+                    fh.write(','.join([q(label), q(unit_of(kind, u)), q(res['reason']), q(comp), q(test), q(stat),
+                                       f'{p:.6g}' if p != '' else '', q(GS.stars(p) if p != '' else '')]
+                                      + [f'{v:.6g}' if isinstance(v, float) else str(v) for v in desc]) + '\n')
+        self.win.statusBar().showMessage(f'Statistics saved: {fn}', 8000)
 
     def export_csv(self):
         fn, _ = QtWidgets.QFileDialog.getSaveFileName(self, 'Export table', 'wormtrack_comparison.csv', 'CSV (*.csv)')

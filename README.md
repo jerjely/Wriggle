@@ -122,6 +122,22 @@ macOS: the first time, right-click `start.command` → Open. For an NVIDIA card,
     Rows of the same group stay together. In the Groups list under the plot, drag a group (or
     use ▲▼) to change the order of the table, the plot and the CSV; double-click it (or
     "Colour…") to change its colour. "Save list…" keeps the order and the colours.
+
+    **Statistics** (every group needs at least 3 recordings). With **Test: Automatic**, Wriggle
+    checks every group with the Shapiro–Wilk test:
+    - all groups look normal (p > 0.05) → parametric. Two groups: Welch's t-test. Three or more:
+      the Brown–Forsythe (Levene, median-centred) test decides between one-way ANOVA with Tukey's HSD
+      (equal variances) and Welch's ANOVA with Games–Howell (unequal variances);
+    - otherwise → non-parametric. Two groups: Mann–Whitney U. Three or more: Kruskal–Wallis with
+      Dunn's test, Holm-corrected.
+
+    You can also force "Parametric" or "Non-parametric". The plot and the text show mean ± SD for
+    parametric tests, and median with the interquartile range for non-parametric ones. The pairwise
+    p values are always listed; when the overall test is not significant this is noted. "Export
+    statistics (CSV)…" writes the test, the overall and the pairwise p values, the group summaries
+    and the Shapiro–Wilk p values for every measure. With large groups Shapiro–Wilk flags even small
+    departures from normality, so the automatic choice turns non-parametric more often; with small
+    groups it rarely does, because it has little power. Report the test the app names.
 11. **Head exploration behavior.** Some animals lie still while only the head moves about, exploring. Wriggle
     finds these stretches by itself: the rear half of the body moves less than 0.04 body lengths
     per second while the head tip covers more than 0.04 body lengths per second (both over about
